@@ -36,6 +36,8 @@ filters by calling produce_gbif_taxonomy_query.
   When intent is not "nature_walk", taxonFilters must be empty.
 """
 
+INTENTS = ["nature_walk", "off_topic", "harmful"]
+
 QUERY_SCHEMA_TOOL = {
     "name": "produce_gbif_taxonomy_query",
     "description": (
@@ -67,7 +69,7 @@ QUERY_SCHEMA_TOOL = {
             },
             "intent": {
                 "type": "string",
-                "enum": ["nature_walk", "off_topic", "harmful"],
+                "enum": INTENTS,
                 "description": (
                     "nature_walk for a genuine request to see nature; "
                     "off_topic for anything unrelated; harmful for intent to "

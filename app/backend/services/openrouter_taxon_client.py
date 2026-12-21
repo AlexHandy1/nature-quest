@@ -1,6 +1,6 @@
 import json
 
-from services.prompts.taxon_resolution import QUERY_SCHEMA_TOOL, TAXON_GUIDANCE
+from services.prompts.taxon_resolution import INTENTS, QUERY_SCHEMA_TOOL, TAXON_GUIDANCE
 
 MODEL = "openai/gpt-oss-120b:nitro"
 REQUEST_TIMEOUT = 30.0
@@ -16,9 +16,6 @@ QUERY_SCHEMA_TOOL_OPENAI = {
 }
 
 
-INTENTS = QUERY_SCHEMA_TOOL["input_schema"]["properties"]["intent"]["enum"]
-
-
 def resolve_taxon_filters(query: str, client, on_response=None, **extra_kwargs) -> list[dict]:
     return _call_tool(query, client, on_response, **extra_kwargs)["taxonFilters"]
 
@@ -29,7 +26,7 @@ def resolve_query(query: str, client, on_response=None, **extra_kwargs) -> tuple
     unknown intent, since it gates whether the query is answered at all."""
     arguments = _call_tool(query, client, on_response, **extra_kwargs)
     intent = arguments.get("intent")
-    if intent not in INTENTS:
+    if not isinstance(intent, str) or intent not in INTENTS:
         raise ValueError(f"OpenRouter tool call returned an invalid intent: {intent!r}")
     return arguments["taxonFilters"], intent
 

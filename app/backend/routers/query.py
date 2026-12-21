@@ -16,8 +16,8 @@ from services.logging_client import (
     timed_checkpoint,
 )
 from services.openrouter_taxon_client import resolve_query
-from services.query_embedding import embed_query
 from services.query_budget import try_consume_daily_budget
+from services.query_embedding import embed_query
 from services.rate_limiter import limiter
 from services.species_enrichment import enrich_species
 from services.species_index import (
