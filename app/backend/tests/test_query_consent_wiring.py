@@ -1,10 +1,13 @@
+import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from routers.query import _resolve_taxon_filters
+import pytest
+
+from routers.query import QueryRefused, _resolve_taxon_filters
 
 
-def _mock_client() -> MagicMock:
+def _mock_client(intent: str = "nature_walk") -> MagicMock:
     client = MagicMock()
     client.chat.completions.create.return_value = SimpleNamespace(
         choices=[
@@ -12,7 +15,9 @@ def _mock_client() -> MagicMock:
                 message=SimpleNamespace(
                     tool_calls=[
                         SimpleNamespace(
-                            function=SimpleNamespace(arguments='{"taxonFilters": []}')
+                            function=SimpleNamespace(
+                                arguments=json.dumps({"taxonFilters": [], "intent": intent})
+                            )
                         )
                     ]
                 )
@@ -86,3 +91,17 @@ def test_resolve_openrouter_api_key_falls_back_to_the_env_var_locally():
         patch.dict("os.environ", {"OPENROUTER_API_KEY": "sk-or-test-key"}),
     ):
         assert _resolve_openrouter_api_key() == "sk-or-test-key"
+
+
+@pytest.mark.parametrize("intent", ["off_topic", "harmful"])
+def test_raises_query_refused_with_the_intent_and_usage_when_not_a_nature_walk(intent):
+    client = _mock_client(intent=intent)
+    with (
+        patch("routers.query.ai_observability.build_openrouter_client", return_value=client),
+        patch("routers.query._resolve_openrouter_api_key", return_value=None),
+        pytest.raises(QueryRefused) as refused,
+    ):
+        _resolve_taxon_filters("how to trap and kill pigeons", distinct_id="anon-1", consent=False)
+
+    assert refused.value.intent == intent
+    assert refused.value.usage == {"input_tokens": 120, "output_tokens": 15}

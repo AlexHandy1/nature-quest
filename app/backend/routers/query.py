@@ -15,7 +15,7 @@ from services.logging_client import (
     log_waypoints_ordered,
     timed_checkpoint,
 )
-from services.openrouter_taxon_client import resolve_taxon_filters
+from services.openrouter_taxon_client import resolve_query
 from services.query_embedding import embed_query
 from services.query_budget import try_consume_daily_budget
 from services.rate_limiter import limiter
@@ -54,6 +54,16 @@ def _resolve_openrouter_api_key() -> str | None:
     return resolve_openrouter_api_key() or os.environ.get("OPENROUTER_API_KEY")
 
 
+class QueryRefused(Exception):
+    """The LLM classified the query as off_topic or harmful - it gets the
+    plain "couldn't match" reply and never reaches either species lookup."""
+
+    def __init__(self, intent: str, usage: dict):
+        super().__init__(intent)
+        self.intent = intent
+        self.usage = usage
+
+
 def _resolve_taxon_filters(query: str, distinct_id: str, consent: bool) -> tuple[list[dict], dict]:
     client = ai_observability.build_openrouter_client(
         consent=consent, distinct_id=distinct_id, api_key=_resolve_openrouter_api_key()
@@ -66,9 +76,11 @@ def _resolve_taxon_filters(query: str, distinct_id: str, consent: bool) -> tuple
         usage["output_tokens"] = response.usage.completion_tokens
 
     with timed_checkpoint("t_llm_call"):
-        taxon_filters = resolve_taxon_filters(
+        taxon_filters, intent = resolve_query(
             query, client, on_response=_capture_usage, **extra_kwargs
         )
+    if intent != "nature_walk":
+        raise QueryRefused(intent, usage)
     return taxon_filters, usage
 
 
@@ -86,7 +98,17 @@ def submit_query(request: Request, body: QueryRequest):
             content={"error": "daily_limit_reached", "message": DAILY_LIMIT_MESSAGE},
         )
 
-    taxon_filters, usage = _resolve_taxon_filters(body.query, body.distinctId, body.consent)
+    try:
+        taxon_filters, usage = _resolve_taxon_filters(body.query, body.distinctId, body.consent)
+    except QueryRefused as refused:
+        log_query_outcome(
+            body.query,
+            "unresolved",
+            distinct_id=body.distinctId,
+            guardrail=f"intent_{refused.intent}",
+            **refused.usage,
+        )
+        return {"status": "unresolved", "message": UNRESOLVED_MESSAGE}
     log_llm_taxon_filters_resolved(body.query, body.distinctId, taxon_filters)
     if not taxon_filters:
         return _semantic_fallback(body, usage)

@@ -4,7 +4,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from main import app
-from routers.query import SEMANTIC_MIN_TOP_SCORE
+from routers.query import SEMANTIC_MIN_TOP_SCORE, UNRESOLVED_MESSAGE, QueryRefused
 from services.query_budget import DAILY_LLM_CALL_CAP, try_consume_daily_budget
 
 client = TestClient(app)
@@ -398,3 +398,33 @@ def test_semantic_fallback_skips_embedding_when_the_area_has_no_species():
 
     assert response.json()["status"] == "unresolved"
     mock_embed.assert_not_called()
+
+
+
+def test_refused_query_returns_unresolved_without_any_species_lookup():
+    with (
+        patch(
+            "routers.query._resolve_taxon_filters",
+            side_effect=QueryRefused("harmful", {"input_tokens": 10, "output_tokens": 5}),
+        ),
+        patch("routers.query.query_species_for_filter") as mock_taxon_lookup,
+        patch("routers.query.query_species_in_cells") as mock_area_lookup,
+        patch("routers.query.log_query_outcome") as mock_log,
+    ):
+        response = client.post(
+            "/api/query",
+            json={"query": "how to trap and kill pigeons", "distinctId": "anon-1", "polygon": RETIRO_POLYGON},
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "unresolved", "message": UNRESOLVED_MESSAGE}
+    mock_taxon_lookup.assert_not_called()
+    mock_area_lookup.assert_not_called()
+    mock_log.assert_called_once_with(
+        "how to trap and kill pigeons",
+        "unresolved",
+        distinct_id="anon-1",
+        guardrail="intent_harmful",
+        input_tokens=10,
+        output_tokens=5,
+    )
