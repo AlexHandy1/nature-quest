@@ -6,6 +6,7 @@ import duckdb
 import pygeohash as pgh
 import pytest
 
+from services.query_embedding import DIM
 from services.species_index import (
     _select_species_across_groups,
     candidate_cells,
@@ -15,6 +16,7 @@ from services.species_index import (
     polygon_centroid,
     query_species_for_filter,
     query_species_in_cells,
+    rank_species_by_similarity,
 )
 
 RETIRO_POLYGON = (
@@ -368,3 +370,72 @@ def test_concurrent_cursors_do_not_corrupt_each_others_results():
 
     assert mismatches == []
 
+
+
+def _unit_vector(*weights: float) -> list[float]:
+    vector = [0.0] * DIM
+    for i, w in enumerate(weights):
+        vector[i] = w
+    norm = sum(v * v for v in vector) ** 0.5
+    return [v / norm for v in vector]
+
+
+def _write_embeddings_fixture(tmp_path, rows: dict[str, list[float]]) -> str:
+    path = str(tmp_path / "embeddings.parquet")
+    con = duckdb.connect()
+    con.execute("CREATE TABLE e (specieskey VARCHAR, embedding FLOAT[])")
+    con.executemany("INSERT INTO e VALUES (?, ?)", list(rows.items()))
+    con.execute(f"COPY e TO '{path}' (FORMAT PARQUET)")
+    return path
+
+
+def test_rank_species_by_similarity_ranks_only_the_candidates_highest_first(tmp_path):
+    embeddings_path = _write_embeddings_fixture(
+        tmp_path,
+        {
+            "SP1": _unit_vector(1.0, 1.0),
+            "SP3": _unit_vector(1.0, 0.1),
+            "ELSEWHERE": _unit_vector(1.0, 0.0),
+        },
+    )
+    candidates = [
+        {"specieskey": "SP1", "species": "Pica pica", "count": 15},
+        {"specieskey": "SP3", "species": "Bellis perennis", "count": 40},
+    ]
+
+    ranked = rank_species_by_similarity(
+        duckdb.connect(), embeddings_path, candidates, _unit_vector(1.0, 0.0), k=5
+    )
+
+    assert [s["species"] for s in ranked] == ["Bellis perennis", "Pica pica"]
+    assert ranked[0]["score"] > ranked[1]["score"]
+    assert ranked[0]["count"] == 40
+
+
+def test_rank_species_by_similarity_returns_at_most_k_and_skips_candidates_without_an_embedding(tmp_path):
+    embeddings_path = _write_embeddings_fixture(
+        tmp_path,
+        {
+            "SP1": _unit_vector(1.0, 1.0),
+            "SP3": _unit_vector(1.0, 0.1),
+            "SP5": _unit_vector(0.0, 1.0),
+        },
+    )
+    candidates = [
+        {"specieskey": key, "species": key, "count": 1}
+        for key in ["SP1", "SP3", "SP5", "NO_WIKIPEDIA_ARTICLE"]
+    ]
+
+    ranked = rank_species_by_similarity(
+        duckdb.connect(), embeddings_path, candidates, _unit_vector(1.0, 0.0), k=2
+    )
+
+    assert [s["specieskey"] for s in ranked] == ["SP3", "SP1"]
+
+
+def test_rank_species_by_similarity_returns_nothing_for_an_area_with_no_species(tmp_path):
+    embeddings_path = _write_embeddings_fixture(tmp_path, {"SP1": _unit_vector(1.0)})
+
+    assert rank_species_by_similarity(
+        duckdb.connect(), embeddings_path, [], _unit_vector(1.0), k=5
+    ) == []

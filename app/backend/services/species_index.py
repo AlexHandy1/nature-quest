@@ -5,6 +5,7 @@ import duckdb
 import pygeohash as pgh
 
 from services.logging_client import timed_checkpoint
+from services.query_embedding import DIM
 from services.secret_manager_client import fetch_secret
 
 DEFAULT_GEOHASH_PRECISION = 6
@@ -128,6 +129,32 @@ def query_species_in_cells(
     semantic fallback ranks, so it can never return a species not present."""
     with timed_checkpoint("t_query_species_in_cells"):
         return _query_species(con, fact_path, dim_path, cells, taxon_clause="", taxon_params=[])
+
+
+def rank_species_by_similarity(
+    con: duckdb.DuckDBPyConnection,
+    embeddings_path: str,
+    candidates: list[dict],
+    query_vector: list[float],
+    k: int,
+) -> list[dict]:
+    """Top-k of the given candidates by cosine similarity to the query, each
+    returned with a "score". Ranks only the candidates (never a global top-k
+    filtered down); candidates with no embedding are skipped."""
+    if not candidates:
+        return []
+    sql = f"""
+        SELECT specieskey,
+               array_cosine_similarity(embedding::FLOAT[{DIM}], ?::FLOAT[{DIM}]) AS score
+        FROM read_parquet(?)
+        WHERE specieskey IN (SELECT UNNEST(?))
+        ORDER BY score DESC
+        LIMIT ?
+    """
+    by_key = {c["specieskey"]: c for c in candidates}
+    with timed_checkpoint("t_semantic_rank", candidate_count=len(candidates)):
+        rows = con.execute(sql, [query_vector, embeddings_path, list(by_key), k]).fetchall()
+    return [{**by_key[key], "score": float(score)} for key, score in rows]
 
 
 def _query_species(
