@@ -11,6 +11,12 @@ FROM python:3.13-slim
 WORKDIR /app
 COPY app/backend/requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
+# Bake the query-embedding model into the image so a cold container never
+# downloads it. Only this module is copied first, so the layer stays cached
+# across ordinary code changes.
+ENV EMBEDDING_MODEL_CACHE_DIR=/app/models
+COPY app/backend/services/__init__.py app/backend/services/query_embedding.py ./services/
+RUN python -c "from services.query_embedding import get_model; get_model()"
 COPY app/backend/ ./
 COPY --from=frontend-build /app/frontend/dist ./static
 

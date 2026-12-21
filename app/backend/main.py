@@ -20,7 +20,7 @@ from slowapi.errors import RateLimitExceeded
 from routers.health import router as health_router
 from routers.narration import router as narration_router
 from routers.query import router as query_router
-from services import ai_observability, species_index, tts
+from services import ai_observability, query_embedding, species_index, tts
 from services.rate_limiter import handle_rate_limit_exceeded, limiter
 
 
@@ -61,6 +61,7 @@ def warm_caches() -> None:
         ai_observability.build_openrouter_client(
             consent=consent, distinct_id="startup-warming", api_key=api_key
         )
+    query_embedding.get_model()
 
 
 @asynccontextmanager

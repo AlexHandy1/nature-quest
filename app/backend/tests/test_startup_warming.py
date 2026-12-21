@@ -1,8 +1,16 @@
 from unittest.mock import patch
 
+import pytest
+
 from fastapi.testclient import TestClient
 
 from main import create_app, warm_caches
+
+
+@pytest.fixture(autouse=True)
+def no_real_embedding_model():
+    with patch("main.query_embedding.get_model"):
+        yield
 
 
 def test_warm_caches_does_nothing_locally():
@@ -69,3 +77,26 @@ def test_lifespan_runs_warm_caches_on_startup(tmp_path):
         TestClient(app),
     ):
         mock_connection.assert_called_once()
+
+
+def test_warm_caches_loads_the_query_embedding_model_on_cloud_run():
+    with (
+        patch.dict("os.environ", {"K_SERVICE": "nature-quest-backend"}),
+        patch("main.species_index.get_shared_connection"),
+        patch("main.tts.resolve_api_key", return_value="sk-or-test-key"),
+        patch("main.ai_observability.build_openrouter_client"),
+        patch("main.query_embedding.get_model") as mock_get_model,
+    ):
+        warm_caches()
+
+    mock_get_model.assert_called_once()
+
+
+def test_warm_caches_does_not_load_the_query_embedding_model_locally():
+    with (
+        patch.dict("os.environ", {}, clear=True),
+        patch("main.query_embedding.get_model") as mock_get_model,
+    ):
+        warm_caches()
+
+    mock_get_model.assert_not_called()
