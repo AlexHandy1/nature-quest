@@ -16,7 +16,25 @@ QUERY_SCHEMA_TOOL_OPENAI = {
 }
 
 
+INTENTS = QUERY_SCHEMA_TOOL["input_schema"]["properties"]["intent"]["enum"]
+
+
 def resolve_taxon_filters(query: str, client, on_response=None, **extra_kwargs) -> list[dict]:
+    return _call_tool(query, client, on_response, **extra_kwargs)["taxonFilters"]
+
+
+def resolve_query(query: str, client, on_response=None, **extra_kwargs) -> tuple[list[dict], str]:
+    """Taxon filters plus the model's intent classification (nature_walk,
+    off_topic or harmful) - raises rather than guessing on a missing or
+    unknown intent, since it gates whether the query is answered at all."""
+    arguments = _call_tool(query, client, on_response, **extra_kwargs)
+    intent = arguments.get("intent")
+    if intent not in INTENTS:
+        raise ValueError(f"OpenRouter tool call returned an invalid intent: {intent!r}")
+    return arguments["taxonFilters"], intent
+
+
+def _call_tool(query: str, client, on_response, **extra_kwargs) -> dict:
     response = client.chat.completions.create(
         model=MODEL,
         messages=[
@@ -35,5 +53,4 @@ def resolve_taxon_filters(query: str, client, on_response=None, **extra_kwargs) 
     if not tool_calls:
         raise ValueError("OpenRouter response did not include a tool call")
 
-    arguments = json.loads(tool_calls[0].function.arguments)
-    return arguments["taxonFilters"]
+    return json.loads(tool_calls[0].function.arguments)
