@@ -31,8 +31,12 @@ resource "google_cloud_run_v2_service" "app" {
       # 2Gi (up from the 512Mi default): the semantic fallback's embedding
       # model plus DuckDB's cache of the embeddings file peaked at ~760MB in
       # local measurement (21 Dec 2026), plateauing rather than growing.
+      # cpu_idle = true is request-based billing: CPU (and billing) only
+      # while requests are in flight, so the warm idle time between
+      # keep_warm.tf's pings costs nothing.
       resources {
         startup_cpu_boost = true
+        cpu_idle          = true
         limits = {
           cpu    = "1"
           memory = "2Gi"
