@@ -103,39 +103,71 @@ def query_species_for_filter(
     cells: list[str],
 ) -> list[dict]:
     column = RANK_TO_COLUMN[taxon_filter["taxonRank"]]
-    sql = f"""
-        WITH joined AS (
-            SELECT f.cell, f.occurrence_count, s.species, s.common_name
-            FROM read_parquet(?) f
-            JOIN read_parquet(?) s ON f.specieskey = s.specieskey
-            WHERE f.cell IN (SELECT UNNEST(?)) AND LOWER(s."{column}") = LOWER(?)
-        ),
-        totals AS (
-            SELECT species, common_name, SUM(occurrence_count) AS total
-            FROM joined
-            GROUP BY species, common_name
-        ),
-        ranked_cells AS (
-            SELECT species, cell, occurrence_count,
-                   ROW_NUMBER() OVER (PARTITION BY species ORDER BY occurrence_count DESC) AS rn
-            FROM joined
-        )
-        SELECT t.species, t.common_name, t.total, r.cell AS hotspot_cell, r.occurrence_count AS hotspot_count
-        FROM totals t JOIN ranked_cells r ON t.species = r.species AND r.rn = 1
-        ORDER BY t.total DESC
-    """
     with timed_checkpoint(
         "t_query_execute",
         taxon_rank=taxon_filter["taxonRank"],
         taxon_value=taxon_filter["taxonValue"],
     ):
-        rows = con.execute(sql, [fact_path, dim_path, cells, taxon_filter["taxonValue"]]).fetchall()
+        return _query_species(
+            con,
+            fact_path,
+            dim_path,
+            cells,
+            taxon_clause=f'AND LOWER(s."{column}") = LOWER(?)',
+            taxon_params=[taxon_filter["taxonValue"]],
+        )
+
+
+def query_species_in_cells(
+    con: duckdb.DuckDBPyConnection,
+    fact_path: str,
+    dim_path: str,
+    cells: list[str],
+) -> list[dict]:
+    """Every species recorded in the cells, any taxon - the candidate set the
+    semantic fallback ranks, so it can never return a species not present."""
+    with timed_checkpoint("t_query_species_in_cells"):
+        return _query_species(con, fact_path, dim_path, cells, taxon_clause="", taxon_params=[])
+
+
+def _query_species(
+    con: duckdb.DuckDBPyConnection,
+    fact_path: str,
+    dim_path: str,
+    cells: list[str],
+    taxon_clause: str,
+    taxon_params: list,
+) -> list[dict]:
+    sql = f"""
+        WITH joined AS (
+            SELECT f.cell, f.occurrence_count, s.specieskey, s.species, s.common_name
+            FROM read_parquet(?) f
+            JOIN read_parquet(?) s ON f.specieskey = s.specieskey
+            WHERE f.cell IN (SELECT UNNEST(?)) {taxon_clause}
+        ),
+        totals AS (
+            SELECT specieskey, species, common_name, SUM(occurrence_count) AS total
+            FROM joined
+            GROUP BY specieskey, species, common_name
+        ),
+        ranked_cells AS (
+            SELECT specieskey, cell, occurrence_count,
+                   ROW_NUMBER() OVER (PARTITION BY specieskey ORDER BY occurrence_count DESC) AS rn
+            FROM joined
+        )
+        SELECT t.specieskey, t.species, t.common_name, t.total,
+               r.cell AS hotspot_cell, r.occurrence_count AS hotspot_count
+        FROM totals t JOIN ranked_cells r ON t.specieskey = r.specieskey AND r.rn = 1
+        ORDER BY t.total DESC
+    """
+    rows = con.execute(sql, [fact_path, dim_path, cells, *taxon_params]).fetchall()
 
     species_list = []
-    for species, common_name, total, hotspot_cell, hotspot_count in rows:
+    for specieskey, species, common_name, total, hotspot_cell, hotspot_count in rows:
         lat, lon, lat_err, lon_err = pgh.decode_exactly(hotspot_cell)
         species_list.append(
             {
+                "specieskey": specieskey,
                 "species": species,
                 "common_name": common_name,
                 "count": int(total),

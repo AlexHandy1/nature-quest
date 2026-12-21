@@ -14,6 +14,7 @@ from services.species_index import (
     open_index_connection,
     polygon_centroid,
     query_species_for_filter,
+    query_species_in_cells,
 )
 
 RETIRO_POLYGON = (
@@ -129,6 +130,45 @@ def test_returns_the_dimension_tables_common_name_falling_back_to_null(tmp_path)
     pica = next(s for s in species if s["species"] == "Pica pica")
     assert sparrow["common_name"] == "House Sparrow"
     assert pica["common_name"] is None
+
+
+def _write_mixed_taxa_fixture_index(tmp_path):
+    fact_path = str(tmp_path / "fact.parquet")
+    dim_path = str(tmp_path / "dimension.parquet")
+    con = duckdb.connect()
+    con.execute(f"""
+        COPY (
+            SELECT * FROM (VALUES
+                ('u4pruy', 'SP1', 10),
+                ('u4pruy', 'SP3', 40),
+                ('u4pruz', 'SP1', 5),
+                ('u4zzzz', 'SP4', 99)
+            ) AS t(cell, specieskey, occurrence_count)
+        ) TO '{fact_path}' (FORMAT PARQUET)
+    """)
+    con.execute(f"""
+        COPY (
+            SELECT * FROM (VALUES
+                ('SP1', 'Pica pica', 'Animalia', 'Aves', 'Magpie'),
+                ('SP3', 'Bellis perennis', 'Plantae', 'Magnoliopsida', 'Daisy'),
+                ('SP4', 'Ursus arctos', 'Animalia', 'Mammalia', 'Brown Bear')
+            ) AS t(specieskey, species, kingdom, class, common_name)
+        ) TO '{dim_path}' (FORMAT PARQUET)
+    """)
+    return fact_path, dim_path
+
+
+def test_query_species_in_cells_returns_every_species_recorded_in_the_cells_regardless_of_taxon(tmp_path):
+    fact_path, dim_path = _write_mixed_taxa_fixture_index(tmp_path)
+
+    species = query_species_in_cells(
+        duckdb.connect(), fact_path, dim_path, cells=["u4pruy", "u4pruz"]
+    )
+
+    assert [(s["specieskey"], s["species"], s["count"]) for s in species] == [
+        ("SP3", "Bellis perennis", 40),
+        ("SP1", "Pica pica", 15),
+    ]
 
 
 def test_open_index_connection_returns_a_working_connection_locally():
