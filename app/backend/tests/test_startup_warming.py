@@ -1,15 +1,22 @@
 from unittest.mock import patch
 
 import pytest
-
 from fastapi.testclient import TestClient
 
 from main import create_app, warm_caches
+from routers.query import (
+    DIMENSION_PARQUET_PATH,
+    EMBEDDINGS_PARQUET_PATH,
+    FACT_PARQUET_PATH,
+)
 
 
 @pytest.fixture(autouse=True)
-def no_real_embedding_model():
-    with patch("main.query_embedding.get_model"):
+def no_real_embedding_model_or_index_reads():
+    with (
+        patch("main.query_embedding.get_model"),
+        patch("main.species_index.warm_index_files"),
+    ):
         yield
 
 
@@ -100,3 +107,21 @@ def test_warm_caches_does_not_load_the_query_embedding_model_locally():
         warm_caches()
 
     mock_get_model.assert_not_called()
+
+
+def test_warm_caches_warms_all_three_index_files_on_cloud_run():
+    with (
+        patch.dict("os.environ", {"K_SERVICE": "nature-quest-backend"}),
+        patch("main.species_index.get_shared_connection"),
+        patch("main.tts.resolve_api_key", return_value="sk-or-test-key"),
+        patch("main.ai_observability.build_openrouter_client"),
+        patch("main.species_index.warm_index_files") as mock_warm,
+    ):
+        warm_caches()
+
+    mock_warm.assert_called_once()
+    assert mock_warm.call_args.args[1] == [
+        FACT_PARQUET_PATH,
+        DIMENSION_PARQUET_PATH,
+        EMBEDDINGS_PARQUET_PATH,
+    ]

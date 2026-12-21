@@ -17,6 +17,7 @@ from services.species_index import (
     query_species_for_filter,
     query_species_in_cells,
     rank_species_by_similarity,
+    warm_index_files,
 )
 
 RETIRO_POLYGON = (
@@ -439,3 +440,26 @@ def test_rank_species_by_similarity_returns_nothing_for_an_area_with_no_species(
     assert rank_species_by_similarity(
         duckdb.connect(), embeddings_path, [], _unit_vector(1.0), k=5
     ) == []
+
+
+def test_warm_index_files_reads_each_file_and_logs_a_checkpoint_per_file(tmp_path, caplog):
+    fact_path, dim_path = _write_fixture_index(tmp_path)
+
+    with caplog.at_level("INFO"):
+        warm_index_files(duckdb.connect(), [fact_path, dim_path])
+
+    warmed = [r.path for r in caplog.records if getattr(r, "checkpoint", None) == "t_warm_index_file"]
+    assert warmed == [fact_path, dim_path]
+
+
+def test_warm_index_files_logs_and_continues_when_a_file_cannot_be_read(tmp_path, caplog):
+    fact_path, _ = _write_fixture_index(tmp_path)
+    missing = str(tmp_path / "missing.parquet")
+
+    with caplog.at_level("INFO"):
+        warm_index_files(duckdb.connect(), [missing, fact_path])
+
+    failures = [r.path for r in caplog.records if r.getMessage() == "index_warm_failed"]
+    warmed = [r.path for r in caplog.records if getattr(r, "checkpoint", None) == "t_warm_index_file"]
+    assert failures == [missing]
+    assert fact_path in warmed

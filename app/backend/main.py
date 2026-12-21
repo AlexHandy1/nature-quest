@@ -19,6 +19,11 @@ from slowapi.errors import RateLimitExceeded
 
 from routers.health import router as health_router
 from routers.narration import router as narration_router
+from routers.query import (
+    DIMENSION_PARQUET_PATH,
+    EMBEDDINGS_PARQUET_PATH,
+    FACT_PARQUET_PATH,
+)
 from routers.query import router as query_router
 from services import ai_observability, query_embedding, species_index, tts
 from services.rate_limiter import handle_rate_limit_exceeded, limiter
@@ -55,7 +60,11 @@ def warm_caches() -> None:
     still build themselves correctly on first real use regardless."""
     if not os.environ.get("K_SERVICE"):
         return
-    species_index.get_shared_connection()
+    connection = species_index.get_shared_connection()
+    species_index.warm_index_files(
+        connection.cursor(),
+        [FACT_PARQUET_PATH, DIMENSION_PARQUET_PATH, EMBEDDINGS_PARQUET_PATH],
+    )
     api_key = tts.resolve_api_key()
     for consent in (False, True):
         ai_observability.build_openrouter_client(

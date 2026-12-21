@@ -1,3 +1,4 @@
+import logging
 import os
 import threading
 
@@ -13,6 +14,8 @@ CANDIDATE_CELL_STEP_DEG = 0.001
 GCS_HMAC_KEY_ID_SECRET = "gcs-index-data-hmac-key-id"
 GCS_HMAC_SECRET_SECRET = "gcs-index-data-hmac-secret"
 TOP_SPECIES_COUNT = 5
+
+logger = logging.getLogger(__name__)
 
 RANK_TO_COLUMN = {
     "kingdom": "kingdom",
@@ -94,6 +97,18 @@ def reset_shared_connection() -> None:
     global _shared_connection
     with _shared_connection_lock:
         _shared_connection = None
+
+
+def warm_index_files(con: duckdb.DuckDBPyConnection, paths: list[str]) -> None:
+    """Reads one row from each index file at startup so the first user query
+    doesn't pay the remote metadata fetch. Best-effort: a failure is logged
+    and skipped, never allowed to stop the container from starting."""
+    for path in paths:
+        try:
+            with timed_checkpoint("t_warm_index_file", path=path):
+                con.execute("SELECT * FROM read_parquet(?) LIMIT 1", [path]).fetchall()
+        except Exception:
+            logger.warning("index_warm_failed", extra={"path": path}, exc_info=True)
 
 
 def query_species_for_filter(
