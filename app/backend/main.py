@@ -14,6 +14,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
 from slowapi.errors import RateLimitExceeded
 
@@ -26,6 +27,10 @@ from routers.query import (
 )
 from routers.query import router as query_router
 from services import ai_observability, query_embedding, species_index, tts
+from services.error_handlers import (
+    handle_request_validation_error,
+    handle_unhandled_exception,
+)
 from services.rate_limiter import handle_rate_limit_exceeded, limiter
 
 
@@ -89,6 +94,8 @@ def create_app(static_dir: Path = DEFAULT_STATIC_DIR) -> FastAPI:
     # a handler narrowed to a specific exception subclass (as it must be, to distinguish
     # handlers) doesn't satisfy that contravariantly — a known typing limitation, not a bug.
     app.add_exception_handler(RateLimitExceeded, handle_rate_limit_exceeded)  # type: ignore[arg-type]
+    app.add_exception_handler(RequestValidationError, handle_request_validation_error)  # type: ignore[arg-type]
+    app.add_exception_handler(Exception, handle_unhandled_exception)
     app.include_router(health_router)
     app.include_router(query_router)
     app.include_router(narration_router)
