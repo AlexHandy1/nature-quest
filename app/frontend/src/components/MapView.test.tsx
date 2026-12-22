@@ -12,10 +12,26 @@ vi.mock('../lib/posthog', () => ({
 }))
 
 vi.mock('react-leaflet', () => ({
-  MapContainer: ({ children }: { children: React.ReactNode }) => (
-    <div data-testid="map-container">{children}</div>
+  MapContainer: ({
+    children,
+    maxBounds,
+    maxBoundsViscosity,
+  }: {
+    children: React.ReactNode
+    maxBounds?: unknown
+    maxBoundsViscosity?: number
+  }) => (
+    <div
+      data-testid="map-container"
+      data-max-bounds={JSON.stringify(maxBounds)}
+      data-max-bounds-viscosity={maxBoundsViscosity}
+    >
+      {children}
+    </div>
   ),
-  TileLayer: () => <div data-testid="tile-layer" />,
+  TileLayer: ({ noWrap }: { noWrap?: boolean }) => (
+    <div data-testid="tile-layer" data-no-wrap={String(Boolean(noWrap))} />
+  ),
   Polygon: ({ positions }: { positions: [number, number][] }) => (
     <div data-testid="area-polygon" data-points={positions.length} />
   ),
@@ -486,4 +502,16 @@ test("a structured error body shows that body's message", async () => {
 
   expect(await screen.findByText('Try redrawing your area.')).toBeInTheDocument()
   expect(trackEvent).toHaveBeenCalledWith('query_outcome', { status: 'invalid_request' })
+})
+
+test('the map is locked to a single, non-repeating world', () => {
+  render(<MapView />)
+
+  const map = screen.getByTestId('map-container')
+  expect(JSON.parse(map.dataset.maxBounds ?? 'null')).toEqual([
+    [-90, -180],
+    [90, 180],
+  ])
+  expect(map.dataset.maxBoundsViscosity).toBe('1')
+  expect(screen.getByTestId('tile-layer').dataset.noWrap).toBe('true')
 })

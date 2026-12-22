@@ -23,6 +23,14 @@ const DEFAULT_ZOOM = 15
 // Low enough to pan out to a world view when drawing an area anywhere.
 const MIN_ZOOM = 2
 const MAX_ZOOM = 18
+// One non-repeating world: without these bounds Leaflet lets the user reach a
+// "world copy" where longitudes come back offset by 360 (e.g. Toowoomba as
+// 511.96), which the backend now rejects. Antimeridian-crossing areas (e.g.
+// Fiji) can't be drawn as a result - accepted limitation.
+const WORLD_BOUNDS: L.LatLngBoundsExpression = [
+  [-90, -180],
+  [90, 180],
+]
 
 type AreaMode = 'fixed' | 'draw'
 
@@ -196,11 +204,14 @@ function MapView() {
           zoom={DEFAULT_ZOOM}
           minZoom={MIN_ZOOM}
           maxZoom={MAX_ZOOM}
+          maxBounds={WORLD_BOUNDS}
+          maxBoundsViscosity={1.0}
           className="map-view__map"
         >
           <TileLayer
             attribution="&copy; OpenStreetMap contributors"
             url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+            noWrap
           />
           {/* Leaflet pathOptions take JS color strings, not CSS custom properties —
               these must be kept in sync by hand with --accent/--text in index.css. */}
