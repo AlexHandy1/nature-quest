@@ -26,7 +26,8 @@ prototypes/     Throwaway validation code — untouched, never deployed, not par
 
 ```
 main.py                    create_app(): FastAPI instance, JSON stdout logging config,
-                             slowapi rate-limiter wiring, .env loading (load_dotenv), static-file
+                             slowapi rate-limiter wiring, the structured validation-error and
+                             catch-all exception handlers (services/error_handlers.py, ADR-023), .env loading (load_dotenv), static-file
                              mount. warm_caches() + a lifespan hook (K_SERVICE only, no-op locally)
                              eagerly build species_index's shared DuckDB/GCS connection and both
                              consent-state OpenRouter clients before uvicorn binds the port, so
@@ -68,8 +69,9 @@ routers/narration.py       POST /api/narrate — rate-limited (same mechanism as
                              audio: base64} response, structured log line on every branch
 models/query.py            QueryRequest (Pydantic) — query, distinctId, consent (default False),
                              polygon (required WKT string, no backend default — REQ-012). A
-                             field_validator enforces a minimum vertex count and a maximum bounding
-                             area, reusing services.species_index.parse_polygon_vertices rather
+                             field_validator enforces a minimum vertex count, every vertex within
+                             longitude [-180, 180] / latitude [-90, 90] (rejected, never wrapped -
+                             ADR-023), and a maximum bounding area, reusing services.species_index.parse_polygon_vertices rather
                              than duplicating WKT-parsing logic. The area cap's rationale changed
                              with ADR-017: it now bounds services/species_index.py's own candidate-
                              cell grid-sampling cost, not GBIF's rate limits — see the constant's
@@ -240,6 +242,14 @@ services/
                              slowapi intercepts before FastAPI's own body parsing; branches by request
                              path so a rate-limited /api/narrate call logs narration_outcome rather
                              than a query event)
+  error_handlers.py         Structured error contract for every route (ADR-023): a
+                             RequestValidationError handler -> 422 {"error": "invalid_request",
+                             "message"} and a catch-all Exception handler -> 500 {"error":
+                             "internal_error", "message"}, fixed user-facing copy only (no exception
+                             text or payload). Both log a query_outcome/narration_outcome; the 500
+                             one also logs the traceback. The 500 handler can't recover the request
+                             body (the route already consumed it), so its outcome line has no
+                             query/distinct_id - correlate via query_submitted
   query_budget.py           Global daily LLM-call counter, threading.Lock-guarded, date-based reset
   narration_budget.py       Same shape as query_budget.py, independent counter — see ADR-014
 static/                    Built frontend assets, copied in at Docker build time — not in git
@@ -247,7 +257,7 @@ static/                    Built frontend assets, copied in at Docker build time
 
 One structural rule: any future router must be registered in `create_app()` **before** the static-file mount — the mount matches every remaining path, so a route added after it would be unreachable. Noted inline in `main.py`.
 
-Local dev needs a repo-root `.env` with `ANTHROPIC_API_KEY` (real narration/rollback LLM calls), `OPENROUTER_API_KEY` (real taxon-resolution LLM calls and real TTS calls), and `POSTHOG_PROJECT_TOKEN` (real server-side PostHog capture when testing with `consent=True`) — gitignored, loaded via `python-dotenv` in `main.py`. The same `.env` must set `FACT_PARQUET_PATH`/`DIMENSION_PARQUET_PATH`/`EMBEDDINGS_PARQUET_PATH` to local copies of the three index files (required at import time; CI sets `/tmp/unused-*` placeholders since unit tests never open them). `tests/evals/test_semantic_search_eval.py` runs the semantic fallback and intent guardrail end to end through `POST /api/query` (guards, descriptive queries, off-topic/harmful stress cases, printing each case's top score). Tests that don't need real API access mock the service-layer functions at the router boundary (see `tests/conftest.py` for the rate-limiter/budget-counter/ai_observability-singleton reset fixtures needed because all three are process-global state — narration_budget.py's counter gets the same treatment). A separate `@pytest.mark.eval` tier (`tests/evals/`, `pytest.ini`) makes real Anthropic/GBIF/Wikipedia/OpenRouter calls — excluded from the default `pytest` run and CI, run explicitly via `pytest -m eval`. Covers happy-path taxon resolution (birds, plants, insects, fungi, turtles), adversarial cases (negation, off-topic, purely qualitative), mixed-taxa expansion (two- and three-way), the fish lay-term expansion (asserts the exact 7-group curated list), a real end-to-end pipeline case for both a single filter and a mixed-taxa pair — runs the real LLM call through the real local DuckDB query layer (ADR-017), then verifies the results independently against live GBIF `species/match` (an oracle on species identity, not on how the local query matched the taxon — still valid post-migration), an optional PostHog-capture check that auto-skips without `POSTHOG_PROJECT_TOKEN`, narration quality checks (length/timing/dash-pause/all-species-mentioned programmatic checks plus an LLM-judged faithfulness/habitat-claim pass, parametrized across three sample walks, plus a live content-safety refusal check — see ADR-014), and a narrative-to-audio check asserting the TTS response is valid, plausibly-sized audio. `tests/test_smoke_llm.py` still exercises the pre-ADR-017 taxon-resolution shape directly (not the router) and is deliberately left as-is pending a broader eval-strategy pass, rather than rewired piecemeal.
+Local dev needs a repo-root `.env` with `ANTHROPIC_API_KEY` (real narration/rollback LLM calls), `OPENROUTER_API_KEY` (real taxon-resolution LLM calls and real TTS calls), and `POSTHOG_PROJECT_TOKEN` (real server-side PostHog capture when testing with `consent=True`) — gitignored, loaded via `python-dotenv` in `main.py`. The same `.env` must set `FACT_PARQUET_PATH`/`DIMENSION_PARQUET_PATH`/`EMBEDDINGS_PARQUET_PATH` to local copies of the three index files (required at import time; CI sets `/tmp/unused-*` placeholders since unit tests never open them). Coordinate correctness has its own net (ADR-023): `tests/test_coordinate_round_trip.py` (CI) round-trips 13 reference points across every hemisphere and both sides of ±180, and `tests/evals/test_coordinate_grounding_eval.py` (eval tier, local data, no API calls) checks real species come back inside the drawn area for 14 places worldwide. `tests/evals/test_semantic_search_eval.py` runs the semantic fallback and intent guardrail end to end through `POST /api/query` (guards, descriptive queries, off-topic/harmful stress cases, printing each case's top score). Tests that don't need real API access mock the service-layer functions at the router boundary (see `tests/conftest.py` for the rate-limiter/budget-counter/ai_observability-singleton reset fixtures needed because all three are process-global state — narration_budget.py's counter gets the same treatment). A separate `@pytest.mark.eval` tier (`tests/evals/`, `pytest.ini`) makes real Anthropic/GBIF/Wikipedia/OpenRouter calls — excluded from the default `pytest` run and CI, run explicitly via `pytest -m eval`. Covers happy-path taxon resolution (birds, plants, insects, fungi, turtles), adversarial cases (negation, off-topic, purely qualitative), mixed-taxa expansion (two- and three-way), the fish lay-term expansion (asserts the exact 7-group curated list), a real end-to-end pipeline case for both a single filter and a mixed-taxa pair — runs the real LLM call through the real local DuckDB query layer (ADR-017), then verifies the results independently against live GBIF `species/match` (an oracle on species identity, not on how the local query matched the taxon — still valid post-migration), an optional PostHog-capture check that auto-skips without `POSTHOG_PROJECT_TOKEN`, narration quality checks (length/timing/dash-pause/all-species-mentioned programmatic checks plus an LLM-judged faithfulness/habitat-claim pass, parametrized across three sample walks, plus a live content-safety refusal check — see ADR-014), and a narrative-to-audio check asserting the TTS response is valid, plausibly-sized audio. `tests/test_smoke_llm.py` still exercises the pre-ADR-017 taxon-resolution shape directly (not the router) and is deliberately left as-is pending a broader eval-strategy pass, rather than rewired piecemeal.
 
 #### Monthly GBIF update (`app/backend/jobs/`)
 
@@ -308,7 +318,13 @@ instance straddles the file replacement.
 
 ```
 src/App.tsx                       Landing page, mounts MapView + ConsentBanner
-src/components/MapView.tsx        Owns query/loading/result/area state. Renders a real navbar
+src/components/MapView.tsx        Locked to one non-repeating world (WORLD_BOUNDS maxBounds,
+                                     maxBoundsViscosity 1.0, noWrap tiles - ADR-023), so drawn
+                                     longitudes are always in [-180, 180]; antimeridian-crossing
+                                     areas can't be drawn. handleSubmit parses via readJsonSafely and
+                                     always leaves loading: a failed fetch or non-JSON body becomes
+                                     outcome "error" with GENERIC_ERROR_MESSAGE, query and area kept.
+                                     Owns query/loading/result/area state. Renders a real navbar
                                      (app-shell → nav-bar: branding, AreaControl, QueryPanel) above
                                      the map, not a floating overlay on it (ADR-012 — this is also
                                      what keeps Leaflet-draw's own controls from being blocked).
@@ -339,6 +355,8 @@ src/components/AreaSizeWarning.tsx Passive inline message when a drawn shape exc
                                      fixes it. The cap's rationale changed with ADR-017 (bounds
                                      candidate_cells' own grid-sampling cost now, not GBIF's rate
                                      limits) but the component/behaviour is unchanged.
+src/lib/http.ts                   readJsonSafely(response) - parsed body or null, never throws
+                                     (used by MapView and NarrationControl, ADR-023)
 src/lib/polygon.ts                Pure helpers: pointsToWkt/wktToPoints (Leaflet points <-> WKT),
                                      validatePolygonPoints (vertex count + bounding-area cap — must
                                      match models/query.py's backend validator's thresholds)
@@ -348,7 +366,10 @@ src/components/QueryPanel.tsx     Query form + loading/non-resolved-outcome mess
                                      already communicate success. GBIF is no longer named anywhere
                                      in this UI (ADR-017) — the loading message is generic, and the
                                      gbif_unavailable outcome/status-link block was removed entirely
-                                     since the backend can never return it any more.
+                                     since the backend can never return it any more. Outcome also
+                                     covers invalid_request/internal_error/error (ADR-023), all error-
+                                     styled; an unknown outcome or empty message still renders an
+                                     error with GENERIC_ERROR_MESSAGE, never a blank.
 src/components/ResultsPanel.tsx   Species list (common name primary, scientific name secondary) in
                                      route order. Each row shows two counts, stacked on the right,
                                      same size: the species' own hotspot-cell count and the
@@ -371,6 +392,9 @@ src/components/NarrationControl.tsx Inline control in ResultsPanel's header row,
                                      ready; decodes the base64 response into a Blob and plays it via
                                      a hidden <audio> element. Transcript stays hidden behind a
                                      separate "Show transcript" toggle, never shown by default.
+                                     A failed fetch, non-JSON body or non-OK response always ends
+                                     in the error state with the body's message or "Something went
+                                     wrong." (ADR-023)
 src/components/ConsentBanner.tsx  Accept/reject, persists choice in localStorage, gates PostHog
 src/lib/posthog.ts                init (opt-out-by-default), optIn/optOut, getDistinctId(), hasConsent(),
                                      trackEvent(), exported CONSENT_KEY

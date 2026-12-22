@@ -2,11 +2,12 @@ import { useEffect, useState } from 'react'
 import { MapContainer, Marker, Polygon, Polyline, Rectangle, TileLayer, useMap } from 'react-leaflet'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
-import QueryPanel, { type Outcome, type Result } from './QueryPanel'
+import QueryPanel, { GENERIC_ERROR_MESSAGE, type Outcome, type Result } from './QueryPanel'
 import ResultsPanel from './ResultsPanel'
 import AreaControl from './AreaControl'
 import DrawAreaControl from './DrawAreaControl'
 import { getDistinctId, hasConsent, trackEvent } from '../lib/posthog'
+import { readJsonSafely } from '../lib/http'
 import { wktToPoints } from '../lib/polygon'
 
 // Centroid of the fixed Retiro Park polygon below — kept in sync manually
@@ -22,6 +23,14 @@ const DEFAULT_ZOOM = 15
 // Low enough to pan out to a world view when drawing an area anywhere.
 const MIN_ZOOM = 2
 const MAX_ZOOM = 18
+// One non-repeating world: without these bounds Leaflet lets the user reach a
+// "world copy" where longitudes come back offset by 360 (e.g. Toowoomba as
+// 511.96), which the backend now rejects. Antimeridian-crossing areas (e.g.
+// Fiji) can't be drawn as a result - accepted limitation.
+const WORLD_BOUNDS: L.LatLngBoundsExpression = [
+  [-90, -180],
+  [90, 180],
+]
 
 type AreaMode = 'fixed' | 'draw'
 
@@ -133,22 +142,35 @@ function MapView() {
     event.preventDefault()
     setLoading(true)
     trackEvent('query_submitted')
-    const response = await fetch('/api/query', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        query,
-        distinctId: getDistinctId(),
-        consent: hasConsent(),
-        polygon: areaState.polygon,
-      }),
-    })
-    const body = await response.json()
-    const outcome: Outcome = body.status ?? body.error
-    setLoading(false)
+    let outcome: Outcome = 'error'
+    let message = GENERIC_ERROR_MESSAGE
+    let resolvedSpecies: Species[] = []
+    try {
+      const response = await fetch('/api/query', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          query,
+          distinctId: getDistinctId(),
+          consent: hasConsent(),
+          polygon: areaState.polygon,
+        }),
+      })
+      const body = await readJsonSafely(response)
+      const bodyOutcome = body?.status ?? body?.error
+      if (typeof bodyOutcome === 'string') {
+        outcome = bodyOutcome as Outcome
+        message = typeof body?.message === 'string' ? body.message : GENERIC_ERROR_MESSAGE
+        if (outcome === 'resolved') resolvedSpecies = (body?.species as Species[]) ?? []
+      }
+    } catch {
+      // Network failure: keep the generic error outcome set above.
+    } finally {
+      setLoading(false)
+    }
     trackEvent('query_outcome', { status: outcome })
-    setResult({ outcome, message: body.message })
-    setSpecies(outcome === 'resolved' ? body.species : [])
+    setResult({ outcome, message })
+    setSpecies(resolvedSpecies)
     setExpandedSpecies(null)
   }
 
@@ -182,11 +204,14 @@ function MapView() {
           zoom={DEFAULT_ZOOM}
           minZoom={MIN_ZOOM}
           maxZoom={MAX_ZOOM}
+          maxBounds={WORLD_BOUNDS}
+          maxBoundsViscosity={1.0}
           className="map-view__map"
         >
           <TileLayer
             attribution="&copy; OpenStreetMap contributors"
             url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+            noWrap
           />
           {/* Leaflet pathOptions take JS color strings, not CSS custom properties —
               these must be kept in sync by hand with --accent/--text in index.css. */}

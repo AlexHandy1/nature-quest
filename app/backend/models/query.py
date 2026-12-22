@@ -43,6 +43,11 @@ class QueryRequest(BaseModel):
         vertices = parse_polygon_vertices(value)
         if len(vertices) < MIN_POLYGON_VERTICES:
             raise ValueError(f"polygon must have at least {MIN_POLYGON_VERTICES} vertices")
+        # Rejected, not wrapped: a longitude off a Leaflet world copy (e.g.
+        # 511.96) used to crash pygeohash with a 500. A 422 keeps any future
+        # frontend regression visible in the logs instead of silently repaired.
+        if any(not (-180 <= lon <= 180 and -90 <= lat <= 90) for lon, lat in vertices):
+            raise ValueError("polygon coordinates must be within longitude [-180, 180], latitude [-90, 90]")
         if _bounding_area_km2(vertices) > MAX_POLYGON_AREA_KM2:
             raise ValueError(f"polygon bounding area must not exceed {MAX_POLYGON_AREA_KM2} km^2")
         return value

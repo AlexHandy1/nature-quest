@@ -2,9 +2,9 @@
 title: Single-world map bounds + structured API errors + frontend error fallback
 version: 1.0
 date_created: 2026-11-20
-last_updated: 2026-11-20
+last_updated: 2026-12-22
 tags: [tool]
-status: Design complete, not yet built
+status: Built 2026-12-22 (see ADR-023)
 sources:
   - app/frontend/src/components/MapView.tsx (production)
   - app/frontend/src/components/DrawAreaControl.tsx (production)
@@ -40,6 +40,26 @@ It has three parts, built in this order:
 
 This document is meant to be implementable by an agent with no other context.
 Read it fully before writing code.
+
+**Changes since drafting (2026-12-22).** Semantic species search shipped
+afterwards (ADR-021), touching `routers/query.py`, `main.py` and
+`services/logging_client.py`. The design and build order here are unchanged.
+The frontend and `models/query.py` are exactly as described. What differs:
+- The router now calls `resolve_query()` (not `resolve_taxon_filters()`) and
+  **catches `ValueError`** from it, returning a 200 "unresolved". Tests that
+  force an unhandled exception must patch `routers.query._resolve_taxon_filters`
+  with a non-`ValueError` (e.g. `RuntimeError`) (§8).
+- Refused queries (`QueryRefused`) and malformed LLM output
+  (`failed_step="llm_output_invalid"`) are additional 200 "unresolved"
+  replies. CON-011 still holds: leave them unchanged.
+- The catch-all 500 (REQ-012) now also covers semantic-path failures. One
+  example is DuckDB's 1GiB memory cap raising under load, which today would
+  be a plain-text 500 and a "Searching…" hang.
+- `log_query_outcome` gained `branch`/`top_score` and has an unused
+  `failed_step` field, all compatible with GUD-010.
+- Validation runs on the maintainer's Mac against the real backend (the
+  local `.env` points at the full global index files), not the dev container
+  or a stub (§12).
 
 ## 1. Purpose & Scope
 
@@ -157,7 +177,9 @@ Read it fully before writing code.
 - **REQ-003**: Any area drawn on the map, reached by any combination of drag,
   scroll-zoom, double-click zoom, zoom buttons, keyboard or "Use my
   location", produces WKT with every longitude in [-180, 180].
-- **REQ-004**: `MIN_ZOOM`. [NEEDS INPUT: keep at 2, or raise to 3? At zoom 2
+- **REQ-004**: `MIN_ZOOM`. **Resolved 2026-12-22: stays at 2.** Screenshots
+  at 1280px and 1920px showed plain grey margins, not broken ones. [Original
+  question: keep at 2, or raise to 3? At zoom 2
   the world is 1024px wide, so wider viewports show grey margins beside it.
   Recommendation: decide from an agent-browser screenshot at 1280px and
   1920px during implementation. Raise to 3 only if the margins look broken.
@@ -236,7 +258,8 @@ Copy wording may be refined during implementation. The codes are the
 contract.
 
 **Unchanged:** 200 bodies (`resolved`, `unresolved`, `no_results`) and 429
-bodies (`rate_limited`, `daily_limit_reached`).
+bodies (`rate_limited`, `daily_limit_reached`). "unresolved" also covers
+intent refusals and malformed LLM output (ADR-021).
 
 **Updated frontend `Outcome` type**
 ```ts
@@ -326,10 +349,11 @@ behaviour at a time.
   - existing empty-query and missing-polygon tests also assert the new body
     shape.
 - New `test_error_handlers.py`:
-  - a route forced to raise (patch a dependency, such as
-    `resolve_taxon_filters`, with `side_effect=RuntimeError`) → 500 JSON
-    `internal_error`, the body doesn't contain the exception text, and the
-    log captured via `caplog` contains the traceback;
+  - a route forced to raise (patch `routers.query._resolve_taxon_filters`
+    with `side_effect=RuntimeError`; not a `ValueError`, which the router
+    now handles itself as a 200 "unresolved") → 500 JSON `internal_error`,
+    the body doesn't contain the exception text, and the log captured via
+    `caplog` contains the traceback;
   - a validation error on `/api/narrate` gets the same 422 shape;
   - a non-JSON request body doesn't crash the validation handler.
 - The existing 429 tests (`test_query_rate_limit.py`, `test_query_budget.py`)
@@ -411,25 +435,37 @@ Options were compared in the 2026-11-19/20 session:
 
 1. All backend and frontend test suites pass (`pytest`, `npm test`), and
    lint and type checks are clean.
-2. **Agent-browser check** against the local Vite dev server and backend
-   (the real backend, or the scratch stub that runs the real
-   `QueryRequest` and `candidate_cells`):
+2. **Agent-browser check** against the local Vite dev server and the real
+   local backend:
    - Zoom to minimum and try to drag a full world-width east and west. The
      centre longitude stays in [-180, 180] and no repeated tiles appear.
    - Scroll-zoom to Toowoomba from the world view, draw around Queens Park,
-     submit. The request WKT shows ≈ 151.9x and there's no 500.
+     submit. The request WKT shows ≈ 151.9x and there's no 500. Also
+     submit a descriptive query (e.g. "pollinators"), the first
+     semantic-search check outside Madrid.
    - Repeat for a UK park. The request WKT is unchanged from before.
-   - Force a plain-text 500 from the stub. The UI shows the error and
-     re-enables the input.
+   - Force a failure (e.g. stop the backend mid-session, or point it at a
+     bad parquet path). The UI shows the error and re-enables the input.
    - Screenshot at 1280px and 1920px to resolve REQ-004.
-   - **Container note:** Chrome in this dev container needed
-     user-extracted system libraries (`LD_LIBRARY_PATH`) and
-     `--no-sandbox --disable-dev-shm-usage`. It was launched manually and
-     agent-browser attached with `--cdp <port>`. A permanent fix belongs in
-     the dev image (`agent-browser install --with-deps` as root, plus
-     `AGENT_BROWSER_ARGS`).
+   - Run agent-browser directly on the Mac. The dev-container Chrome
+     workaround from 2026-11-20 is no longer needed.
 3. After deploy: confirm the Toowoomba flow on the live app, and check that
    no further `pygeohash` `ValueError` appears in Cloud Run logs.
+
+**Validation record (2026-12-22).**
+- Agent-browser on the Mac, local Vite plus the real backend:
+  - `setView` to longitude 511.96 clamped the centre to 123.8.
+  - Dragging east four times stopped at a visible east edge of exactly 180.
+  - Only one world renders at minimum zoom (`noWrap` confirmed on the live
+    layer).
+- The maintainer verified the Toowoomba draw-and-submit flow by hand, since
+  agent-browser coordinate clicking was unreliable here.
+- Extra regression net beyond this spec:
+  - `tests/test_coordinate_round_trip.py` plus the frontend
+    `polygon.test.ts` round-trip 13 global reference points. A deliberate
+    lat/lon swap fails 6 of them.
+  - `tests/evals/test_coordinate_grounding_eval.py` covers 14 real places,
+    including Fiji and Samoa.
 
 ## 13. Related Specs / Further Reading
 

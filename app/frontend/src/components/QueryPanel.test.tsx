@@ -1,7 +1,7 @@
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { vi, test, expect } from 'vitest'
-import QueryPanel from './QueryPanel'
+import QueryPanel, { GENERIC_ERROR_MESSAGE } from './QueryPanel'
 
 function baseProps(overrides = {}) {
   return {
@@ -111,4 +111,20 @@ test('keeps the form enabled and resubmittable after a non-resolved outcome', ()
 
   expect(screen.getByLabelText('What would you want to see on a walk?')).not.toBeDisabled()
   expect(screen.getByRole('button', { name: /create walk/i })).not.toBeDisabled()
+})
+
+test.each(['invalid_request', 'internal_error', 'error'] as const)(
+  'renders the %s outcome with error styling and its message',
+  (outcome) => {
+    renderPanel({ result: { outcome, message: 'Something went wrong here.' } })
+
+    expect(screen.getByText('Something went wrong here.')).toHaveClass('form-message--error')
+  }
+)
+
+test('an unknown outcome with no message still renders a non-empty error', () => {
+  renderPanel({ result: { outcome: 'something_new', message: '' } })
+
+  const message = screen.getByText(GENERIC_ERROR_MESSAGE)
+  expect(message).toHaveClass('form-message--error')
 })

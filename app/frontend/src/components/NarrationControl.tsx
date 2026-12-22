@@ -1,6 +1,9 @@
 import { useRef, useState } from 'react'
 import type { Species } from './MapView'
+import { readJsonSafely } from '../lib/http'
 import { hasConsent } from '../lib/posthog'
+
+const GENERIC_NARRATION_ERROR = 'Something went wrong.'
 
 type Status = 'idle' | 'loading' | 'ready' | 'error'
 
@@ -27,30 +30,35 @@ function NarrationControl({ species, distinctId }: NarrationControlProps) {
   async function handleGenerate() {
     setStatus('loading')
     setErrorMessage(null)
-    const response = await fetch('/api/narrate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        species: species.map((s) => ({
-          common_name: s.common_name ?? s.species,
-          species: s.species,
-          hotspot_lat: s.hotspot_lat,
-          hotspot_lon: s.hotspot_lon,
-          extract: s.extract ?? null,
-        })),
-        distinctId,
-        consent: hasConsent(),
-      }),
-    })
-    const body = await response.json()
-    if (!response.ok) {
+    try {
+      const response = await fetch('/api/narrate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          species: species.map((s) => ({
+            common_name: s.common_name ?? s.species,
+            species: s.species,
+            hotspot_lat: s.hotspot_lat,
+            hotspot_lon: s.hotspot_lon,
+            extract: s.extract ?? null,
+          })),
+          distinctId,
+          consent: hasConsent(),
+        }),
+      })
+      const body = await readJsonSafely(response)
+      if (!response.ok || !body) {
+        setStatus('error')
+        setErrorMessage(typeof body?.message === 'string' ? body.message : GENERIC_NARRATION_ERROR)
+        return
+      }
+      setAudioUrl(base64ToBlobUrl(body.audio as string))
+      setNarrative(body.narrative as string)
+      setStatus('ready')
+    } catch {
       setStatus('error')
-      setErrorMessage(body.message ?? 'Something went wrong.')
-      return
+      setErrorMessage(GENERIC_NARRATION_ERROR)
     }
-    setAudioUrl(base64ToBlobUrl(body.audio))
-    setNarrative(body.narrative)
-    setStatus('ready')
   }
 
   function togglePlayback() {

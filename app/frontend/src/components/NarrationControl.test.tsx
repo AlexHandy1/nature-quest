@@ -112,3 +112,25 @@ test('sends consent from hasConsent()', async () => {
   const [, options] = fetchMock.mock.calls[0]
   expect(JSON.parse(options.body).consent).toBe(true)
 })
+
+test('a plain-text 500 leaves the loading state and shows an error', async () => {
+  const user = userEvent.setup()
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('Internal Server Error', { status: 500 })))
+  render(<NarrationControl species={SPECIES} distinctId="anon-1" />)
+
+  await user.click(screen.getByRole('button', { name: /create narrative/i }))
+
+  await waitFor(() => expect(screen.getByText('Something went wrong.')).toBeInTheDocument())
+  expect(screen.getByRole('button', { name: /create narrative/i })).toBeEnabled()
+})
+
+test('a network failure leaves the loading state and shows an error', async () => {
+  const user = userEvent.setup()
+  vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch')))
+  render(<NarrationControl species={SPECIES} distinctId="anon-1" />)
+
+  await user.click(screen.getByRole('button', { name: /create narrative/i }))
+
+  await waitFor(() => expect(screen.getByText('Something went wrong.')).toBeInTheDocument())
+  expect(screen.getByRole('button', { name: /create narrative/i })).toBeEnabled()
+})

@@ -100,3 +100,25 @@ def test_polygon_exceeding_area_cap_returns_422_before_any_llm_or_duckdb_call():
     mock_llm.assert_not_called()
     mock_duckdb.assert_not_called()
 
+
+
+def test_out_of_range_polygon_returns_structured_422_before_any_llm_or_duckdb_call():
+    toowoomba_on_a_world_copy = (
+        "POLYGON((511.95 -27.56,511.96 -27.56,511.96 -27.55,511.95 -27.56))"
+    )
+    with (
+        patch("routers.query._resolve_taxon_filters") as mock_llm,
+        patch("routers.query.query_species_for_filter") as mock_duckdb,
+        patch("routers.query.query_species_in_cells") as mock_area_lookup,
+    ):
+        response = client.post(
+            "/api/query",
+            json={"query": "birds", "distinctId": "anon-123", "polygon": toowoomba_on_a_world_copy},
+        )
+
+    assert response.status_code == 422
+    assert response.json()["error"] == "invalid_request"
+    assert "detail" not in response.json()
+    mock_llm.assert_not_called()
+    mock_duckdb.assert_not_called()
+    mock_area_lookup.assert_not_called()

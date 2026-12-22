@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { vi, test, expect, beforeEach } from 'vitest'
 import MapView from './MapView'
 import { hasConsent, trackEvent } from '../lib/posthog'
+import { GENERIC_ERROR_MESSAGE } from './QueryPanel'
 
 vi.mock('../lib/posthog', () => ({
   getDistinctId: vi.fn(() => 'anon-123'),
@@ -11,10 +12,26 @@ vi.mock('../lib/posthog', () => ({
 }))
 
 vi.mock('react-leaflet', () => ({
-  MapContainer: ({ children }: { children: React.ReactNode }) => (
-    <div data-testid="map-container">{children}</div>
+  MapContainer: ({
+    children,
+    maxBounds,
+    maxBoundsViscosity,
+  }: {
+    children: React.ReactNode
+    maxBounds?: unknown
+    maxBoundsViscosity?: number
+  }) => (
+    <div
+      data-testid="map-container"
+      data-max-bounds={JSON.stringify(maxBounds)}
+      data-max-bounds-viscosity={maxBoundsViscosity}
+    >
+      {children}
+    </div>
   ),
-  TileLayer: () => <div data-testid="tile-layer" />,
+  TileLayer: ({ noWrap }: { noWrap?: boolean }) => (
+    <div data-testid="tile-layer" data-no-wrap={String(Boolean(noWrap))} />
+  ),
   Polygon: ({ positions }: { positions: [number, number][] }) => (
     <div data-testid="area-polygon" data-points={positions.length} />
   ),
@@ -447,4 +464,54 @@ test('allows submitting a new query after a resolved outcome', async () => {
 
   expect(screen.getByLabelText('What would you want to see on a walk?')).not.toBeDisabled()
   expect(screen.getByRole('button', { name: /create walk/i })).not.toBeDisabled()
+})
+
+test('a plain-text 500 shows an error message and re-enables the form', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('Internal Server Error', { status: 500 })))
+  render(<MapView />)
+
+  await submit()
+
+  expect(await screen.findByText(GENERIC_ERROR_MESSAGE)).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: /create walk/i })).toBeEnabled()
+  expect(screen.queryByText(/searching/i)).not.toBeInTheDocument()
+  expect(trackEvent).toHaveBeenCalledWith('query_outcome', { status: 'error' })
+})
+
+test('a network failure shows an error message and keeps the query for retry', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch')))
+  render(<MapView />)
+
+  await submit('birds')
+
+  expect(await screen.findByText(GENERIC_ERROR_MESSAGE)).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: /create walk/i })).toBeEnabled()
+  expect(screen.getByLabelText('What would you want to see on a walk?')).toHaveValue('birds')
+})
+
+test("a structured error body shows that body's message", async () => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn().mockResolvedValue(
+      jsonResponse(422, { error: 'invalid_request', message: 'Try redrawing your area.' })
+    )
+  )
+  render(<MapView />)
+
+  await submit()
+
+  expect(await screen.findByText('Try redrawing your area.')).toBeInTheDocument()
+  expect(trackEvent).toHaveBeenCalledWith('query_outcome', { status: 'invalid_request' })
+})
+
+test('the map is locked to a single, non-repeating world', () => {
+  render(<MapView />)
+
+  const map = screen.getByTestId('map-container')
+  expect(JSON.parse(map.dataset.maxBounds ?? 'null')).toEqual([
+    [-90, -180],
+    [90, 180],
+  ])
+  expect(map.dataset.maxBoundsViscosity).toBe('1')
+  expect(screen.getByTestId('tile-layer').dataset.noWrap).toBe('true')
 })
