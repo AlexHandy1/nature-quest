@@ -1,7 +1,7 @@
 # ADR-021: Semantic Species Search - LLM-First Routing, Cell-Restricted Semantic Fallback, Intent Guardrail
 
 ## Status
-Accepted
+Accepted. Decision 4 (bucket reads per query) superseded by ADR-024: embeddings are now loaded into memory at startup, with bucket reads kept as the fallback.
 
 ## Date
 2026-12-22

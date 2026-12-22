@@ -25,6 +25,7 @@ from services.species_index import (
     TOP_SPECIES_COUNT,
     _select_species_across_groups,
     candidate_cells,
+    ensure_embeddings_table,
     get_connection_cursor,
     polygon_centroid,
     query_species_for_filter,
@@ -163,13 +164,15 @@ def _semantic_fallback(body: QueryRequest, usage: dict):
     candidates = query_species_in_cells(
         con, FACT_PARQUET_PATH, DIMENSION_PARQUET_PATH, candidate_cells(body.polygon)
     )
-    ranked = (
-        rank_species_by_similarity(
+    ranked: list[dict] = []
+    if candidates:
+        # No-op once loaded (at startup on Cloud Run); locally this lazily
+        # loads on the first semantic query. Falls back to bucket reads if
+        # loading failed.
+        ensure_embeddings_table(EMBEDDINGS_PARQUET_PATH)
+        ranked = rank_species_by_similarity(
             con, EMBEDDINGS_PARQUET_PATH, candidates, embed_query(body.query), k=TOP_SPECIES_COUNT
         )
-        if candidates
-        else []
-    )
     top_score = ranked[0]["score"] if ranked else None
     log_species_selected(body.query, body.distinctId, ranked)
 

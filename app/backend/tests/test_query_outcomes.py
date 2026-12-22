@@ -4,7 +4,12 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from main import app
-from routers.query import SEMANTIC_MIN_TOP_SCORE, UNRESOLVED_MESSAGE, QueryRefused
+from routers.query import (
+    EMBEDDINGS_PARQUET_PATH,
+    SEMANTIC_MIN_TOP_SCORE,
+    UNRESOLVED_MESSAGE,
+    QueryRefused,
+)
 from services.query_budget import DAILY_LLM_CALL_CAP, try_consume_daily_budget
 
 client = TestClient(app)
@@ -274,6 +279,7 @@ def _post_descriptive_query(ranked: list[dict]):
         patch("routers.query.query_species_in_cells", return_value=[SEMANTIC_CANDIDATE]),
         patch("routers.query.embed_query", return_value=[0.1, 0.2]) as mock_embed,
         patch("routers.query.rank_species_by_similarity", return_value=ranked) as mock_rank,
+        patch("routers.query.ensure_embeddings_table") as mock_ensure,
         patch("routers.query.enrich_species", side_effect=lambda species: species),
         patch("routers.query.query_species_for_filter") as mock_taxon_lookup,
         patch("routers.query.log_query_outcome") as mock_log,
@@ -282,6 +288,7 @@ def _post_descriptive_query(ranked: list[dict]):
             "/api/query",
             json={"query": "pollinators", "distinctId": "anon-1", "polygon": RETIRO_POLYGON},
         )
+    mock_ensure.assert_called_once_with(EMBEDDINGS_PARQUET_PATH)
     return response, mock_embed, mock_rank, mock_taxon_lookup, mock_log
 
 

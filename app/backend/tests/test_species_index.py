@@ -10,8 +10,10 @@ from services.query_embedding import DIM
 from services.species_index import (
     _select_species_across_groups,
     candidate_cells,
+    ensure_embeddings_table,
     get_connection_cursor,
     get_shared_connection,
+    load_embeddings_table,
     open_index_connection,
     polygon_centroid,
     query_species_for_filter,
@@ -185,8 +187,8 @@ def test_open_index_connection_caps_duckdb_memory_below_the_container_limit():
     with patch.dict(os.environ, {}, clear=True):
         con = open_index_connection()
 
-    assert con.execute("SELECT current_setting('memory_limit')").fetchone() == ("1.0 GiB",)
-    assert con.cursor().execute("SELECT current_setting('memory_limit')").fetchone() == ("1.0 GiB",)
+    assert con.execute("SELECT current_setting('memory_limit')").fetchone() == ("1.5 GiB",)
+    assert con.cursor().execute("SELECT current_setting('memory_limit')").fetchone() == ("1.5 GiB",)
 
 
 def test_open_index_connection_configures_gcs_auth_on_cloud_run():
@@ -471,3 +473,52 @@ def test_warm_index_files_logs_and_continues_when_a_file_cannot_be_read(tmp_path
     warmed = [r.path for r in caplog.records if getattr(r, "checkpoint", None) == "t_warm_index_file"]
     assert failures == [missing]
     assert fact_path in warmed
+
+
+def test_ranking_uses_the_loaded_table_and_no_longer_reads_the_parquet_file(tmp_path):
+    embeddings_path = _write_embeddings_fixture(
+        tmp_path, {"SP1": _unit_vector(1.0, 1.0), "SP3": _unit_vector(1.0, 0.1)}
+    )
+    candidates = [
+        {"specieskey": "SP1", "species": "Pica pica", "count": 15},
+        {"specieskey": "SP3", "species": "Bellis perennis", "count": 40},
+    ]
+    con = duckdb.connect()
+
+    load_embeddings_table(con, embeddings_path)
+    os.remove(embeddings_path)
+    ranked = rank_species_by_similarity(con.cursor(), embeddings_path, candidates, _unit_vector(1.0, 0.0), k=5)
+
+    assert [s["species"] for s in ranked] == ["Bellis perennis", "Pica pica"]
+    assert ranked[0]["score"] > ranked[1]["score"]
+
+
+def test_ensure_embeddings_table_loads_once_onto_the_shared_connection(tmp_path):
+    embeddings_path = _write_embeddings_fixture(tmp_path, {"SP1": _unit_vector(1.0)})
+
+    with patch.dict(os.environ, {}, clear=True), patch(
+        "services.species_index.load_embeddings_table", wraps=load_embeddings_table
+    ) as mock_load:
+        assert ensure_embeddings_table(embeddings_path) is True
+        assert ensure_embeddings_table(embeddings_path) is True
+        os.remove(embeddings_path)
+        ranked = rank_species_by_similarity(
+            get_connection_cursor(), embeddings_path, [{"specieskey": "SP1", "species": "Pica pica"}],
+            _unit_vector(1.0), k=5,
+        )
+
+    assert mock_load.call_count == 1
+    assert [s["species"] for s in ranked] == ["Pica pica"]
+
+
+def test_ensure_embeddings_table_logs_and_falls_back_without_retrying_when_loading_fails(tmp_path, caplog):
+    missing = str(tmp_path / "missing.parquet")
+
+    with patch.dict(os.environ, {}, clear=True), caplog.at_level("WARNING"), patch(
+        "services.species_index.load_embeddings_table", wraps=load_embeddings_table
+    ) as mock_load:
+        assert ensure_embeddings_table(missing) is False
+        assert ensure_embeddings_table(missing) is False
+
+    assert mock_load.call_count == 1
+    assert [r.getMessage() for r in caplog.records].count("embeddings_load_failed") == 1

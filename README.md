@@ -3,7 +3,7 @@
 Nature Quest aims to make it easier and more fun to find interesting nature nearby and get out and experience it, by turning natural-language requests ("Show me some birds and plants!", or descriptive ones like "pollinators" or "creatures that come out at night") into guided nature walks grounded in real species observations, for any drawn area in the world. Each walk comes with an AI-generated audio narrative guide, so you can listen to the story of what you're seeing hands-free as you walk the route.
 
 **Live**: https://nature-quest-production-465dsuxpnq-ew.a.run.app
-(Cloud Run scales to zero, so a visit after a quiet spell can wait ~20-30s for a cold start. A keep-warm ping runs every 10 minutes from 06:00 to 23:50 UTC, so cold starts are rare in that window and still likely overnight; see `docs/decisions/ADR-022`. Once warm, walks generate in about a second, slightly longer for descriptive queries.)
+(after a quiet spell, the app may take 20-30 seconds to load from a cold start; once it's loaded, walks should generate in about a second)
 
 ![Nature Quest example walk](docs/images/basic_example_for_readme.png)
 

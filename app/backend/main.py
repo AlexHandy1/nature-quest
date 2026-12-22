@@ -67,9 +67,9 @@ def warm_caches() -> None:
         return
     connection = species_index.get_shared_connection()
     species_index.warm_index_files(
-        connection.cursor(),
-        [FACT_PARQUET_PATH, DIMENSION_PARQUET_PATH, EMBEDDINGS_PARQUET_PATH],
+        connection.cursor(), [FACT_PARQUET_PATH, DIMENSION_PARQUET_PATH]
     )
+    species_index.ensure_embeddings_table(EMBEDDINGS_PARQUET_PATH)
     api_key = tts.resolve_api_key()
     for consent in (False, True):
         ai_observability.build_openrouter_client(

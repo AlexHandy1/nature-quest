@@ -14,11 +14,13 @@ CANDIDATE_CELL_STEP_DEG = 0.001
 GCS_HMAC_KEY_ID_SECRET = "gcs-index-data-hmac-key-id"
 GCS_HMAC_SECRET_SECRET = "gcs-index-data-hmac-secret"
 TOP_SPECIES_COUNT = 5
-# Explicit cap well under the 2Gi Cloud Run limit (leaving room for Python,
-# the embedding model and request handling) so heavy concurrent scans spill
-# or error inside DuckDB instead of OOM-killing the container - not left to
-# DuckDB's own detection of the container's memory limit.
-DUCKDB_MEMORY_LIMIT = "1GiB"
+# Explicit cap under the 2Gi Cloud Run limit (leaving room for Python, the
+# embedding model and request handling) so heavy concurrent scans spill or
+# error inside DuckDB instead of OOM-killing the container - not left to
+# DuckDB's own detection of the container's memory limit. Sized to hold the
+# ~370MB in-memory embeddings table (ADR-024) plus query working memory.
+DUCKDB_MEMORY_LIMIT = "1.5GiB"
+EMBEDDINGS_TABLE = "embeddings"
 
 logger = logging.getLogger(__name__)
 
@@ -99,10 +101,39 @@ def get_connection_cursor() -> duckdb.DuckDBPyConnection:
     return get_shared_connection().cursor()
 
 
+_embeddings_load_attempted = False
+_embeddings_loaded = False
+_embeddings_lock = threading.Lock()
+
+
+def ensure_embeddings_table(embeddings_path: str) -> bool:
+    """Loads the embeddings into the shared connection at most once per
+    process. Best-effort: on failure it logs and returns False, and ranking
+    keeps reading the file from the bucket - slower, never down. No retry
+    until the next process start, so a failed load can't make every query
+    pay for a full download."""
+    global _embeddings_load_attempted, _embeddings_loaded
+    if not _embeddings_load_attempted:
+        with _embeddings_lock:
+            if not _embeddings_load_attempted:
+                _embeddings_load_attempted = True
+                try:
+                    load_embeddings_table(get_shared_connection(), embeddings_path)
+                    _embeddings_loaded = True
+                except Exception:
+                    logger.warning(
+                        "embeddings_load_failed", extra={"path": embeddings_path}, exc_info=True
+                    )
+    return _embeddings_loaded
+
+
 def reset_shared_connection() -> None:
-    global _shared_connection
+    global _shared_connection, _embeddings_load_attempted, _embeddings_loaded
     with _shared_connection_lock:
         _shared_connection = None
+    with _embeddings_lock:
+        _embeddings_load_attempted = False
+        _embeddings_loaded = False
 
 
 def warm_index_files(con: duckdb.DuckDBPyConnection, paths: list[str]) -> None:
@@ -164,18 +195,44 @@ def rank_species_by_similarity(
     filtered down); candidates with no embedding are skipped."""
     if not candidates:
         return []
+    in_memory = _has_embeddings_table(con)
+    source = EMBEDDINGS_TABLE if in_memory else "read_parquet(?)"
     sql = f"""
         SELECT specieskey,
                array_cosine_similarity(embedding::FLOAT[{DIM}], ?::FLOAT[{DIM}]) AS score
-        FROM read_parquet(?)
+        FROM {source}
         WHERE specieskey IN (SELECT UNNEST(?))
         ORDER BY score DESC
         LIMIT ?
     """
     by_key = {c["specieskey"]: c for c in candidates}
-    with timed_checkpoint("t_semantic_rank", candidate_count=len(candidates)):
-        rows = con.execute(sql, [query_vector, embeddings_path, list(by_key), k]).fetchall()
+    params = [query_vector, *([] if in_memory else [embeddings_path]), list(by_key), k]
+    with timed_checkpoint("t_semantic_rank", candidate_count=len(candidates), in_memory=in_memory):
+        rows = con.execute(sql, params).fetchall()
     return [{**by_key[key], "score": float(score)} for key, score in rows]
+
+
+def load_embeddings_table(con: duckdb.DuckDBPyConnection, embeddings_path: str) -> None:
+    """Copies the embeddings file into an in-memory table, already cast to
+    fixed-size arrays, so ranking stops re-reading ~370MB from GCS per query
+    (ADR-024). Every cursor on the same connection sees the table."""
+    with timed_checkpoint("t_load_embeddings_table"):
+        con.execute(
+            f"""
+            CREATE OR REPLACE TABLE {EMBEDDINGS_TABLE} AS
+            SELECT specieskey, embedding::FLOAT[{DIM}] AS embedding FROM read_parquet(?)
+            """,
+            [embeddings_path],
+        )
+
+
+def _has_embeddings_table(con: duckdb.DuckDBPyConnection) -> bool:
+    return (
+        con.execute(
+            "SELECT 1 FROM duckdb_tables() WHERE table_name = ?", [EMBEDDINGS_TABLE]
+        ).fetchone()
+        is not None
+    )
 
 
 def _query_species(
