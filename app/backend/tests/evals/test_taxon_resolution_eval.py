@@ -190,6 +190,9 @@ def test_species_specific_query_resolves_to_the_nearest_genus_filter():
     """"Species" isn't a supported taxonRank (see QUERY_SCHEMA_TOOL's enum),
     so a species-specific request should degrade to the closest supported
     rank rather than fail to resolve."""
+    # Known flaky (21 Dec 2026): the LLM occasionally returns class:Aves or a
+    # misspelled genus ("Erichthus") instead. 9/10 correct on the prompt
+    # before the intent field was added, 12/14 after - not caused by it.
     taxon_filters = _resolve("I want to see European robins")
 
     assert taxon_filters == [{"taxonRank": "genus", "taxonValue": "Erithacus"}]

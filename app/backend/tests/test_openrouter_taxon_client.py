@@ -8,6 +8,7 @@ from services.openrouter_taxon_client import (
     MODEL,
     QUERY_SCHEMA_TOOL_OPENAI,
     REQUEST_TIMEOUT,
+    resolve_query,
     resolve_taxon_filters,
 )
 from services.prompts.taxon_resolution import QUERY_SCHEMA_TOOL, TAXON_GUIDANCE
@@ -142,3 +143,43 @@ def test_no_model_specific_logic_outside_the_model_constant():
     source = inspect.getsource(module)
     occurrences = source.count(MODEL)
     assert occurrences == 1, "MODEL string must appear exactly once (its own definition)"
+
+
+def test_resolve_query_returns_the_taxon_filters_and_the_classified_intent():
+    client = _mock_client(json.dumps({"taxonFilters": [], "intent": "harmful"}))
+
+    taxon_filters, intent = resolve_query("how to trap and kill pigeons", client)
+
+    assert taxon_filters == []
+    assert intent == "harmful"
+
+
+@pytest.mark.parametrize("arguments", [{"taxonFilters": []}, {"taxonFilters": [], "intent": "maybe"}])
+def test_resolve_query_raises_when_the_intent_is_missing_or_unknown(arguments):
+    client = _mock_client(json.dumps(arguments))
+
+    with pytest.raises(ValueError):
+        resolve_query("pollinators", client)
+
+
+def test_query_schema_requires_an_intent_classification():
+    schema = QUERY_SCHEMA_TOOL["input_schema"]
+
+    assert "intent" in schema["required"]
+    assert schema["properties"]["intent"]["enum"] == ["nature_walk", "off_topic", "harmful"]
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"intent": "nature_walk"},
+        {"taxonFilters": "Aves", "intent": "nature_walk"},
+        {"taxonFilters": [{"taxonRank": "species", "taxonValue": "Erithacus rubecula"}], "intent": "nature_walk"},
+        {"taxonFilters": [{"taxonRank": "class"}], "intent": "nature_walk"},
+    ],
+)
+def test_resolve_query_raises_when_the_taxon_filters_are_malformed(arguments):
+    client = _mock_client(json.dumps(arguments))
+
+    with pytest.raises(ValueError):
+        resolve_query("robins", client)

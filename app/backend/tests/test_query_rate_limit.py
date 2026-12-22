@@ -13,7 +13,10 @@ RETIRO_POLYGON = (
 
 
 def test_requests_within_the_per_ip_rate_limit_are_not_blocked():
-    with patch("routers.query._resolve_taxon_filters", return_value=([], {})):
+    with (
+        patch("routers.query._resolve_taxon_filters", return_value=([], {})),
+        patch("routers.query.query_species_in_cells", return_value=[]),
+    ):
         for _ in range(10):
             response = client.post(
                 "/api/query",
@@ -23,7 +26,10 @@ def test_requests_within_the_per_ip_rate_limit_are_not_blocked():
 
 
 def test_exceeding_the_per_ip_rate_limit_returns_429():
-    with patch("routers.query._resolve_taxon_filters", return_value=([], {})):
+    with (
+        patch("routers.query._resolve_taxon_filters", return_value=([], {})),
+        patch("routers.query.query_species_in_cells", return_value=[]),
+    ):
         for _ in range(10):
             client.post(
                 "/api/query",
@@ -42,6 +48,7 @@ def test_exceeding_the_per_ip_rate_limit_returns_429():
 def test_exceeding_the_per_ip_rate_limit_logs_the_guardrail():
     with (
         patch("routers.query._resolve_taxon_filters", return_value=([], {})),
+        patch("routers.query.query_species_in_cells", return_value=[]),
         patch("services.rate_limiter.log_query_outcome") as mock_log,
     ):
         for _ in range(10):

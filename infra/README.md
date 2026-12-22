@@ -101,6 +101,38 @@ policy for a couple of minutes before it propagates; and the Console's
 project selector can silently disagree with a page's `?project=` URL,
 showing the wrong project's (empty) data.
 
+**Recurring, harmless plan drift.** Every `plan` proposes clearing
+`client`/`client_version` on the Cloud Run service and the monthly job, and
+removing a service-level `scaling` block (min/manual instance count 0).
+CI's `gcloud run deploy` re-adds these labels and that block on every
+deploy. Applying it changes nothing in practice. Don't mistake it for a
+real change; check the rest of the diff.
+
+**Apply required env vars before merging code that reads them.**
+`routers/query.py` reads `FACT_PARQUET_PATH`, `DIMENSION_PARQUET_PATH` and
+`EMBEDDINGS_PARQUET_PATH` at import time. A deploy whose code expects a
+variable Cloud Run doesn't have fails to start. So `terraform apply` the
+env var first. The currently running code simply ignores an extra
+variable.
+
+**Cold starts: billing mode and keep-warm pings (ADR-022).** The service
+uses request-based billing (`cpu_idle = true` in `cloud_run.tf`), so a
+warm instance costs nothing while idle. `keep_warm.tf` pings `/health`
+every 10 minutes from 06:00 to 23:50 UTC. The deliberate 00:00-06:00 UTC
+gap lets instances shut down nightly, after the monthly GBIF update, so
+caches refresh. Do manual embeddings uploads inside that gap. The first
+upgrade, if cold starts remain common, is `min_instance_count = 1` (about
+$15-20/month at 2Gi; see ADR-022 before switching, since it removes the
+nightly restart).
+
+**Budget alert lives in the Cloud Console, not Terraform.** It's a monthly
+£5 budget on this project, alerting at 20% (£1), 50% and 100% of actual
+spend and at 100% of forecast (Billing → Budgets & alerts). Google budgets
+have no daily period, so the £1 and forecast thresholds stand in for a
+daily alert. Managing it in Terraform would need the billing account ID
+and `billingbudgets.googleapis.com` enabled on the project; neither is set
+up.
+
 ## Manual deploy (CI/CD unavailable)
 
 The normal path is merging to `main`, which deploys automatically via

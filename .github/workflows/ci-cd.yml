@@ -62,6 +62,7 @@ jobs:
       # test_species_index.py uses its own tmp_path fixture files directly.
       FACT_PARQUET_PATH: /tmp/unused-fact.parquet
       DIMENSION_PARQUET_PATH: /tmp/unused-dimension.parquet
+      EMBEDDINGS_PARQUET_PATH: /tmp/unused-embeddings.parquet
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

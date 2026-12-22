@@ -8,6 +8,8 @@ Nature Quest is a FastAPI backend + Vite/React frontend that turns a natural-lan
 
 Request path: free text → LLM taxon resolution (OpenRouter, model-agnostic client — currently `openai/gpt-oss-120b:nitro`, generic/unpinned routing, chosen for latency — see `docs/status_docs/REPORT_duckdb_caching_latency_experiment_221026.md`) → per-taxon DuckDB query against a local Parquet index (occurrence counts + common names, pre-aggregated from GBIF's public BigQuery dataset — see ADR-017) → nearest-neighbour route ordering → species enrichment (Wikipedia image/extract only; common name is already joined) → response rendered as map markers (drawn as each species' hotspot-cell footprint, not a precise point — several species can share a cell) plus a results panel. GBIF itself is **not** a live dependency of this path any more — it's a batch data source, not a per-request API call. This sits behind per-IP rate limiting and a daily LLM-call budget guardrail, with structured operational logging and consent-gated PostHog observability (client- and server-side).
 
+The same LLM call also classifies the request's intent (`nature_walk` / `off_topic` / `harmful`); anything but `nature_walk` gets the generic "couldn't match" reply before any species lookup. When the LLM returns no taxon filters for a genuine request (descriptive/thematic queries like "pollinators"), a **semantic fallback** ranks every species recorded in the drawn area by cosine similarity between the embedded query and each species' Wikipedia-extract embedding (read from the bucket), keeps the top 5 if the best match clears a confidence floor, and feeds them into the same route-ordering/enrichment/response path. See ADR-021.
+
 Audio narration (spoken per-waypoint field-guide text) is a secondary, optional action available once a walk has resolved: a "Create narrative" control inline in the results panel triggers `POST /api/narrate`, which grounds a short narrative in each species' Wikipedia extract, generates it (Anthropic), synthesizes it to audio (OpenRouter/Kokoro-82M), and returns both in one response. See ADR-014 for the data-flow and response-shape reasoning.
 
 ## Components
@@ -30,8 +32,11 @@ main.py                    create_app(): FastAPI instance, JSON stdout logging c
                              consent-state OpenRouter clients before uvicorn binds the port, so
                              Cloud Run's startup probe (and therefore real traffic) waits for this
                              instead of a user's first request paying it — see
-                             docs/status_docs/REPORT_duckdb_caching_latency_experiment_221026.md
-routers/health.py          GET /health
+                             docs/status_docs/REPORT_duckdb_caching_latency_experiment_221026.md.
+                             Also loads the query-embedding model and runs a best-effort warm-up
+                             read of the fact/dimension/embeddings files (warm_index_files - logs
+                             and continues on failure, never blocks startup) - see ADR-022
+routers/health.py          GET /health (also the target of the keep-warm Cloud Scheduler pings)
 routers/query.py           POST /api/query — rate-limited; validate → daily budget → LLM resolve
                              to a list of taxon filters (+ token usage capture) → candidate_cells
                              (polygon → geohash cells, once per request) → one DuckDB query per
@@ -40,6 +45,16 @@ routers/query.py           POST /api/query — rate-limited; validate → daily 
                              Wikipedia enrichment → 3-outcome response (resolved/unresolved/
                              no_results — gbif_unavailable no longer exists, see ADR-017),
                              structured log line on every branch (REQ-017).
+                             The LLM call goes through resolve_query(), which also returns an
+                             intent: off_topic/harmful raises QueryRefused -> "unresolved" reply,
+                             logged with guardrail="intent_<intent>", no lookups. Empty taxon
+                             filters on a nature_walk -> _semantic_fallback(): query_species_in_cells
+                             -> embed_query -> rank_species_by_similarity (top TOP_SPECIES_COUNT)
+                             -> "unresolved" if the top score is below SEMANTIC_MIN_TOP_SCORE,
+                             else the shared _resolved_response() (route order + enrichment);
+                             query_outcome carries branch="semantic" + top_score (ADR-021).
+                             EMBEDDINGS_PARQUET_PATH is a third required import-time env var,
+                             same rules as the other two
                              FACT_PARQUET_PATH/DIMENSION_PARQUET_PATH are required env vars (no
                              hardcoded default) read at module import time — set to the real
                              gs:// bucket on Cloud Run (infra/cloud_run.tf), to a local file path
@@ -172,6 +187,19 @@ services/
                              _select_species_across_groups (quota/round-robin merge across taxon
                              filters, see ADR-011) moved here from the deleted gbif_client.py —
                              pure, data-source-agnostic, unchanged behaviour
+                             Semantic-fallback additions (ADR-021): query_species_in_cells() -
+                             same SQL/fields as query_species_for_filter (shared _query_species
+                             builder) with no taxon filter; both now return specieskey and group by
+                             it. rank_species_by_similarity() - array_cosine_similarity over
+                             read_parquet(embeddings) restricted to the given candidates (never a
+                             global top-k filtered down), skips candidates with no embedding.
+                             warm_index_files() - best-effort startup warm-up (ADR-022)
+  query_embedding.py        embed_query(text) with fastembed/ONNX
+                             sentence-transformers/all-MiniLM-L6-v2 (384-dim) - must match the
+                             model jobs/wikipedia_embed_extracts.py built the species vectors with
+                             (a unit test asserts this). Model built once per process (lock),
+                             weights baked into the Docker image at EMBEDDING_MODEL_CACHE_DIR so a
+                             cold container never downloads them; warmed by main.py on Cloud Run
   wikipedia_client.py       fetch_species_summary(common_name, scientific_name) — Wikipedia summary
                              API, common name first then scientific name fallback on a missing/
                              disambiguation article; returns {image_url, extract} in one fetch (the
@@ -219,7 +247,7 @@ static/                    Built frontend assets, copied in at Docker build time
 
 One structural rule: any future router must be registered in `create_app()` **before** the static-file mount — the mount matches every remaining path, so a route added after it would be unreachable. Noted inline in `main.py`.
 
-Local dev needs a repo-root `.env` with `ANTHROPIC_API_KEY` (real narration/rollback LLM calls), `OPENROUTER_API_KEY` (real taxon-resolution LLM calls and real TTS calls), and `POSTHOG_PROJECT_TOKEN` (real server-side PostHog capture when testing with `consent=True`) — gitignored, loaded via `python-dotenv` in `main.py`. Tests that don't need real API access mock the service-layer functions at the router boundary (see `tests/conftest.py` for the rate-limiter/budget-counter/ai_observability-singleton reset fixtures needed because all three are process-global state — narration_budget.py's counter gets the same treatment). A separate `@pytest.mark.eval` tier (`tests/evals/`, `pytest.ini`) makes real Anthropic/GBIF/Wikipedia/OpenRouter calls — excluded from the default `pytest` run and CI, run explicitly via `pytest -m eval`. Covers happy-path taxon resolution (birds, plants, insects, fungi, turtles), adversarial cases (negation, off-topic, purely qualitative), mixed-taxa expansion (two- and three-way), the fish lay-term expansion (asserts the exact 7-group curated list), a real end-to-end pipeline case for both a single filter and a mixed-taxa pair — runs the real LLM call through the real local DuckDB query layer (ADR-017), then verifies the results independently against live GBIF `species/match` (an oracle on species identity, not on how the local query matched the taxon — still valid post-migration), an optional PostHog-capture check that auto-skips without `POSTHOG_PROJECT_TOKEN`, narration quality checks (length/timing/dash-pause/all-species-mentioned programmatic checks plus an LLM-judged faithfulness/habitat-claim pass, parametrized across three sample walks, plus a live content-safety refusal check — see ADR-014), and a narrative-to-audio check asserting the TTS response is valid, plausibly-sized audio. `tests/test_smoke_llm.py` still exercises the pre-ADR-017 taxon-resolution shape directly (not the router) and is deliberately left as-is pending a broader eval-strategy pass, rather than rewired piecemeal.
+Local dev needs a repo-root `.env` with `ANTHROPIC_API_KEY` (real narration/rollback LLM calls), `OPENROUTER_API_KEY` (real taxon-resolution LLM calls and real TTS calls), and `POSTHOG_PROJECT_TOKEN` (real server-side PostHog capture when testing with `consent=True`) — gitignored, loaded via `python-dotenv` in `main.py`. The same `.env` must set `FACT_PARQUET_PATH`/`DIMENSION_PARQUET_PATH`/`EMBEDDINGS_PARQUET_PATH` to local copies of the three index files (required at import time; CI sets `/tmp/unused-*` placeholders since unit tests never open them). `tests/evals/test_semantic_search_eval.py` runs the semantic fallback and intent guardrail end to end through `POST /api/query` (guards, descriptive queries, off-topic/harmful stress cases, printing each case's top score). Tests that don't need real API access mock the service-layer functions at the router boundary (see `tests/conftest.py` for the rate-limiter/budget-counter/ai_observability-singleton reset fixtures needed because all three are process-global state — narration_budget.py's counter gets the same treatment). A separate `@pytest.mark.eval` tier (`tests/evals/`, `pytest.ini`) makes real Anthropic/GBIF/Wikipedia/OpenRouter calls — excluded from the default `pytest` run and CI, run explicitly via `pytest -m eval`. Covers happy-path taxon resolution (birds, plants, insects, fungi, turtles), adversarial cases (negation, off-topic, purely qualitative), mixed-taxa expansion (two- and three-way), the fish lay-term expansion (asserts the exact 7-group curated list), a real end-to-end pipeline case for both a single filter and a mixed-taxa pair — runs the real LLM call through the real local DuckDB query layer (ADR-017), then verifies the results independently against live GBIF `species/match` (an oracle on species identity, not on how the local query matched the taxon — still valid post-migration), an optional PostHog-capture check that auto-skips without `POSTHOG_PROJECT_TOKEN`, narration quality checks (length/timing/dash-pause/all-species-mentioned programmatic checks plus an LLM-judged faithfulness/habitat-claim pass, parametrized across three sample walks, plus a live content-safety refusal check — see ADR-014), and a narrative-to-audio check asserting the TTS response is valid, plausibly-sized audio. `tests/test_smoke_llm.py` still exercises the pre-ADR-017 taxon-resolution shape directly (not the router) and is deliberately left as-is pending a broader eval-strategy pass, rather than rewired piecemeal.
 
 #### Monthly GBIF update (`app/backend/jobs/`)
 
@@ -261,6 +289,20 @@ ADR-019). Two independent Cloud Monitoring alerts cover it: a structured-
 log alert on every run's outcome (pass/warn/block), and a GCP-level
 backstop on the Job's own execution-failure metric, for failures that
 never reach the point of logging an outcome at all.
+
+#### Wikipedia embeddings pipeline (`app/backend/jobs/wikipedia_*`)
+
+Manual, run-on-demand scripts (no Cloud Run Job or schedule yet) that
+produce `wikipedia_species_embeddings.parquet` (`specieskey` + 384-dim
+`embedding`, ~240k species with an English Wikipedia match) for the
+semantic fallback: `wikipedia_build_manifest.py` (title-dump match) ->
+`wikipedia_extracts_fetch.py` (batched MediaWiki Action API, checkpointed)
+-> `wikipedia_embed_extracts.py` (fastembed, chunk-checkpointed) ->
+`wikipedia_build_embeddings_table.py` -> `wikipedia_upload_embeddings_table.py`
+(impersonates the write-only `index_refresh` identity). Species added by
+the monthly GBIF update get no embedding until this is re-run. Upload
+inside the 00:00-06:00 UTC keep-warm gap (ADR-022) so no long-lived warm
+instance straddles the file replacement.
 
 ### Frontend (`app/frontend/`)
 
@@ -340,7 +382,7 @@ The dev server (`npm run dev`) proxies `/api` and `/health` to `localhost:8000` 
 
 ### Infrastructure (`infra/`)
 
-Terraform-managed: Cloud Run (`nature-quest-production`, `europe-west1`, public, `max_instance_count=2`, `POSTHOG_PROJECT_TOKEN`/`FACT_PARQUET_PATH`/`DIMENSION_PARQUET_PATH` env vars — the latter two point at the real `gs://` index-data bucket, no local default so dev can never accidentally hit it), Artifact Registry (Docker images), a dedicated Cloud Run runtime service account (`nature-quest-run`), Secret Manager secrets (`anthropic-api-key`, `openrouter-api-key` — values set out-of-band; `gcs-index-data-hmac-key-id`/`gcs-index-data-hmac-secret` — values generated by Terraform itself, ADR-018 — all four IAM-bound to `nature-quest-run`), a separate GCS bucket (`infra/gcs_index_data.tf`) serving the local DuckDB index data (ADR-016/ADR-017) with a least-privilege read/write split — `nature-quest-run` gets read-only access to that one bucket, a second, separate identity (`nature-quest-index-refresh`) gets write-only access for the monthly automated data refresh, and the two are never combined — a Cloud Run Job + Cloud Scheduler trigger running that refresh monthly (`infra/monthly_gbif_update_job.tf`; see the Backend section's "Monthly GBIF update" subsection and ADR-019 — this was a manual, one-off process before 24 Oct 2026), Cloud Monitoring (`monitoring.tf` — an email notification channel, a log-based metric counting `query_outcome` log lines, and an alert policy firing on every one, per `ADR-010` — plus two more alert policies dedicated to the monthly job itself, see its own subsection), and Workload Identity Federation for GitHub Actions (see Deploy flow below). Remote state lives in a GCS bucket, bootstrapped manually once — see `infra/README.md` for that one-off step, `terraform apply` usage, and `infra/manual_deploy.sh` (a CI/CD-outage fallback that reproduces the build+deploy jobs locally).
+Terraform-managed: Cloud Run (`nature-quest-production`, `europe-west1`, public, `max_instance_count=2`, 1 vCPU / 2Gi memory (raised from the 512Mi default for the semantic fallback's model + embeddings cache, ADR-021), request-based billing (`cpu_idle = true`, ADR-022), `POSTHOG_PROJECT_TOKEN`/`FACT_PARQUET_PATH`/`DIMENSION_PARQUET_PATH`/`EMBEDDINGS_PARQUET_PATH` env vars — the latter three point at the real `gs://` index-data bucket, no local default so dev can never accidentally hit it), a keep-warm Cloud Scheduler job (`infra/keep_warm.tf`: `GET /health` every 10 min, 06:00–23:50 UTC, leaving a nightly gap so instances restart daily — ADR-022), Artifact Registry (Docker images), a dedicated Cloud Run runtime service account (`nature-quest-run`), Secret Manager secrets (`anthropic-api-key`, `openrouter-api-key` — values set out-of-band; `gcs-index-data-hmac-key-id`/`gcs-index-data-hmac-secret` — values generated by Terraform itself, ADR-018 — all four IAM-bound to `nature-quest-run`), a separate GCS bucket (`infra/gcs_index_data.tf`) serving the local DuckDB index data (ADR-016/ADR-017) with a least-privilege read/write split — `nature-quest-run` gets read-only access to that one bucket, a second, separate identity (`nature-quest-index-refresh`) gets write-only access for the monthly automated data refresh, and the two are never combined — a Cloud Run Job + Cloud Scheduler trigger running that refresh monthly (`infra/monthly_gbif_update_job.tf`; see the Backend section's "Monthly GBIF update" subsection and ADR-019 — this was a manual, one-off process before 24 Oct 2026), Cloud Monitoring (`monitoring.tf` — an email notification channel, a log-based metric counting `query_outcome` log lines, and an alert policy firing on every one, per `ADR-010` — plus two more alert policies dedicated to the monthly job itself, see its own subsection), and Workload Identity Federation for GitHub Actions (see Deploy flow below). Remote state lives in a GCS bucket, bootstrapped manually once — see `infra/README.md` for that one-off step, `terraform apply` usage, and `infra/manual_deploy.sh` (a CI/CD-outage fallback that reproduces the build+deploy jobs locally).
 
 ## Request flow
 
@@ -352,7 +394,15 @@ Browser → Cloud Run (nature-quest-production) → FastAPI (main.py)
                                                     │      client selection) → services/openrouter_taxon_client.py
                                                     │      (OpenRouter API, openai/gpt-oss-120b:nitro, real
                                                     │      key from Secret Manager — services/anthropic_client.py
-                                                    │      stays available as a manual, tested rollback)
+                                                    │      stays available as a manual, tested rollback;
+                                                    │      also classifies intent - off_topic/harmful
+                                                    │      -> "unresolved", no lookups below)
+                                                    │    → taxon filters: per-filter species lookup (below)
+                                                    │      no filters: semantic fallback (ADR-021) -
+                                                    │      species_index.query_species_in_cells →
+                                                    │      services/query_embedding.py (in-process) →
+                                                    │      rank_species_by_similarity against the
+                                                    │      embeddings parquet on GCS → confidence floor
                                                     │    → services/species_index.py (candidate_cells,
                                                     │      then one DuckDB query per taxon filter against
                                                     │      Parquet on GCS via httpfs — HMAC key from

@@ -28,8 +28,19 @@ resource "google_cloud_run_v2_service" "app" {
       # Doubles CPU during container startup (+10s after) to speed up cold
       # starts - billed only for that short boosted window, negligible cost
       # at current traffic (see 211026 cold-start discussion).
+      # 2Gi (up from the 512Mi default): the semantic fallback's embedding
+      # model plus DuckDB's cache of the embeddings file peaked at ~760MB in
+      # local measurement (21 Dec 2026), plateauing rather than growing.
+      # cpu_idle = true is request-based billing: CPU (and billing) only
+      # while requests are in flight, so the warm idle time between
+      # keep_warm.tf's pings costs nothing.
       resources {
         startup_cpu_boost = true
+        cpu_idle          = true
+        limits = {
+          cpu    = "1"
+          memory = "2Gi"
+        }
       }
 
       env {
@@ -47,6 +58,10 @@ resource "google_cloud_run_v2_service" "app" {
       env {
         name  = "DIMENSION_PARQUET_PATH"
         value = "gs://${google_storage_bucket.index_data.name}/species_dimension_with_common_names.parquet"
+      }
+      env {
+        name  = "EMBEDDINGS_PARQUET_PATH"
+        value = "gs://${google_storage_bucket.index_data.name}/wikipedia_species_embeddings.parquet"
       }
     }
   }

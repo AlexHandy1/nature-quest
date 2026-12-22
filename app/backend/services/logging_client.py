@@ -15,6 +15,8 @@ def log_query_outcome(
     gbif_result_count: int | None = None,
     failed_step: str | None = None,
     elapsed_ms: int | None = None,
+    branch: str | None = None,
+    top_score: float | None = None,
 ) -> None:
     query_logger.info(
         "query_outcome",
@@ -28,6 +30,8 @@ def log_query_outcome(
             "gbif_result_count": gbif_result_count,
             "failed_step": failed_step,
             "elapsed_ms": elapsed_ms,
+            "branch": branch,
+            "top_score": top_score,
         },
     )
 

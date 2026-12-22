@@ -50,14 +50,43 @@ Nothing shipped — this was a pure investigation session, no code changes.
   reindex around 5-10 Nov 2026, with real taxon-key churn reported elsewhere
   (e.g. ~300 NZ Plantae species keys changed, American wigeon re-filed from
   one specieskey to another).
-- **Tested and ruled out one specific theory**: a secondary source
-  (faunal.org) claimed GBIF's November reprocessing also changed
-  `occurrenceStatus` values from `PRESENT`/`ABSENT` to
-  `Detected`/`NotDetected`. Checked directly against the live table
-  (`SELECT occurrencestatus, COUNT(*) ... GROUP BY occurrencestatus`): only
-  `PRESENT` (3,750,353,006), `ABSENT` (137,011,368), and null (29) exist.
-  This mechanism does not apply to this BigQuery mirror - ruled out.
-  **Cost note**: this query, plus a second one checking null/non-null
+- **`occurrenceStatus` vocabulary change (`PRESENT`/`ABSENT` ->
+  `DETECTED`/`NOT_DETECTED`) - confirmed real, but confirmed not to affect
+  this pipeline today.** A secondary source (faunal.org) first raised this
+  as GBIF's November reprocessing changing `occurrenceStatus` values. Two
+  separate checks were run:
+  1. **BigQuery mirror** (what this pipeline actually reads): queried the
+     live table directly (`SELECT occurrencestatus, COUNT(*) ... GROUP BY
+     occurrencestatus`) - only `PRESENT` (3,750,353,006), `ABSENT`
+     (137,011,368), and null (29) exist; these three sum to exactly
+     3,887,364,403, the table's full row count from its metadata - proving
+     the query captured every row with nothing missed, and that no
+     `DETECTED`/`NOT_DETECTED` value is present anywhere in this table as
+     of today (11 Dec 2026).
+  2. **AWS Open Data mirror** (`s3://gbif-open-data-us-east-1/occurrence/`,
+     public, `--no-sign-request`): the user separately reported colleagues
+     had seen pipelines break there after `occurrenceStatus` switched
+     entirely to `DETECTED`/`NOT_DETECTED`. Checked directly - downloaded
+     one small shard (`occurrence/2026-12-01/occurrence.parquet/000001`,
+     ~145KB, 3,191 rows) and read it locally with DuckDB:
+     `NOT_DETECTED` (213) + `DETECTED` (2,978) = 3,191, every row
+     accounted for, **zero** `PRESENT`/`ABSENT` values anywhere in the
+     shard. The AWS snapshot's own timestamp (2026-12-02 00:11) matches
+     the BigQuery table's `lastModifiedTime` (2026-12-02 00:01) almost
+     exactly - same underlying GBIF release, mirrored to two clouds.
+  **Conclusion**: GBIF genuinely made this vocabulary change for the Dec
+  2026 release (confirming the colleagues' report), but the two mirrors
+  have diverged on it - AWS exposes the new raw vocabulary directly, while
+  BigQuery's public dataset still normalizes/maps it back to the legacy
+  `PRESENT`/`ABSENT` values (via its own export job, deliberately or
+  simply not yet caught up). Our pipeline's hardcoded
+  `WHERE occurrencestatus = 'PRESENT'` filter reads BigQuery, so it is
+  **not** the cause of the Dec 7 block - but this is a live, forward-
+  looking risk, not a closed one: if BigQuery's mirror ever catches up to
+  AWS's new vocabulary, this filter would silently exclude every row with
+  no error, exactly as it reportedly did elsewhere. See Next steps.
+  **Cost note**: the BigQuery check above, plus a second one checking
+  null/non-null
   `specieskey` counts, ran as real (not dry-run) queries against the full
   3.89B-row table with no cost check first - 153,377,308,672 bytes billed
   total (~153.4 GB, ~$0.95 at on-demand pricing). User flagged this
@@ -203,15 +232,53 @@ Worked out explicitly so the next session doesn't have to re-derive it:
 
 ## Next steps
 
-1. **Do nothing until the January 2027 run.** Re-check its guardrail
-   outcome against the two scenarios above.
-2. If January still blocks: run the per-specieskey fact-table diff (Nov
+1. **Do nothing until the January 2027 run - reaffirmed, including in
+   light of the `occurrenceStatus` finding above.** That finding is a
+   forward-looking risk (BigQuery's mirror could later adopt
+   `DETECTED`/`NOT_DETECTED` too), not evidence bearing on the Dec 7 block
+   itself, so it doesn't change the decision to wait a cycle. Re-check
+   January's guardrail outcome against the two scenarios already worked
+   out above.
+2. **Add a defensive check against the `occurrenceStatus` vocabulary
+   silently changing on the BigQuery side too.** Currently
+   `_SCAN_INTO_TEMP_TABLE_SQL` hardcodes
+   `WHERE occurrencestatus = 'PRESENT'` with no validation - if BigQuery's
+   mirror ever catches up to AWS's new `DETECTED`/`NOT_DETECTED`
+   vocabulary (confirmed real there, see above), every row would silently
+   fail this filter with no error, the same failure mode reported
+   elsewhere.
+   - **Worked out what this would actually do to the pipeline, precisely**:
+     not a clean `block` verdict. If the filter matches zero rows, the
+     scan/export/recombine/verify steps would likely still succeed
+     (BigQuery still writes a schema-valid, empty shard), but
+     `compute_stats_from_parquet`'s `SELECT SUM(occurrence_count), ...`
+     returns SQL `NULL` (Python `None`) for `total_occurrence_count` over
+     zero rows, not `0`. That `None` then hits `_count_check`'s
+     `if release_value < baseline_value` and raises an unhandled
+     `TypeError: '<' not supported between instances of 'NoneType' and
+     'int'` - **crashing the job**, not logging a structured `block`
+     outcome with `block_reasons`.
+   - **Confirmed this doesn't put production at risk either way**: a crash
+     and a graceful block both stop before step 4/5's promote, so the
+     live release is unaffected regardless. The only real cost of the
+     crash path is diagnostic speed - a crash surfaces as a bare
+     `TypeError` in Cloud Run's failure logs rather than this session's
+     clean, structured `block_reasons` output, so root-causing it would
+     take longer than it did this time, not that anything breaks.
+   - Mitigation (still worth doing, not urgent): assert/log the distinct
+     `occurrencestatus` values seen each run (or just their count) as part
+     of the existing guardrail/logging step, so a silent vocabulary shift
+     surfaces immediately and by name, instead of as a bare `TypeError`
+     stack trace to reverse-engineer later. Today's BigQuery data is
+     unaffected, so this can wait until there's other work touching this
+     file.
+3. If January still blocks: run the per-specieskey fact-table diff (Nov
    production vs. whichever target) that this session identified but
    didn't execute, to pin down whether this is diffuse backbone-driven
    null-keying or plain upstream retraction - at that point, enough data
    (two blocked months) would justify the cost of pulling the full ~2GB
    fact files from both releases.
-3. Separately, unrelated to the block itself: update
+4. Separately, unrelated to the block itself: update
    `CHECKLISTBANK_COL_XR_DATASET_KEY` from 315557 (COL26.6 XR) to whatever
    dataset key corresponds to COL26.10 XR in ChecklistBank, following the
    verification chain already documented in the code comment (GBIF
@@ -220,7 +287,7 @@ Worked out explicitly so the next session doesn't have to re-derive it:
    `api.checklistbank.org/dataset/{key}`). Restores common-name coverage
    for the 2,320 newly-appeared species; not blocking, can be done
    independently at any time.
-4. **Process note for future BigQuery investigation sessions**: always
+5. **Process note for future BigQuery investigation sessions**: always
    `--dry_run` (or otherwise estimate bytes) before querying
    `bigquery-public-data.gbif.occurrences` or any other multi-billion-row
    public table directly - this session billed ~153 GB (~$0.95) across two

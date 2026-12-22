@@ -6,6 +6,7 @@ import duckdb
 import pygeohash as pgh
 import pytest
 
+from services.query_embedding import DIM
 from services.species_index import (
     _select_species_across_groups,
     candidate_cells,
@@ -14,6 +15,9 @@ from services.species_index import (
     open_index_connection,
     polygon_centroid,
     query_species_for_filter,
+    query_species_in_cells,
+    rank_species_by_similarity,
+    warm_index_files,
 )
 
 RETIRO_POLYGON = (
@@ -131,11 +135,58 @@ def test_returns_the_dimension_tables_common_name_falling_back_to_null(tmp_path)
     assert pica["common_name"] is None
 
 
+def _write_mixed_taxa_fixture_index(tmp_path):
+    fact_path = str(tmp_path / "fact.parquet")
+    dim_path = str(tmp_path / "dimension.parquet")
+    con = duckdb.connect()
+    con.execute(f"""
+        COPY (
+            SELECT * FROM (VALUES
+                ('u4pruy', 'SP1', 10),
+                ('u4pruy', 'SP3', 40),
+                ('u4pruz', 'SP1', 5),
+                ('u4zzzz', 'SP4', 99)
+            ) AS t(cell, specieskey, occurrence_count)
+        ) TO '{fact_path}' (FORMAT PARQUET)
+    """)
+    con.execute(f"""
+        COPY (
+            SELECT * FROM (VALUES
+                ('SP1', 'Pica pica', 'Animalia', 'Aves', 'Magpie'),
+                ('SP3', 'Bellis perennis', 'Plantae', 'Magnoliopsida', 'Daisy'),
+                ('SP4', 'Ursus arctos', 'Animalia', 'Mammalia', 'Brown Bear')
+            ) AS t(specieskey, species, kingdom, class, common_name)
+        ) TO '{dim_path}' (FORMAT PARQUET)
+    """)
+    return fact_path, dim_path
+
+
+def test_query_species_in_cells_returns_every_species_recorded_in_the_cells_regardless_of_taxon(tmp_path):
+    fact_path, dim_path = _write_mixed_taxa_fixture_index(tmp_path)
+
+    species = query_species_in_cells(
+        duckdb.connect(), fact_path, dim_path, cells=["u4pruy", "u4pruz"]
+    )
+
+    assert [(s["specieskey"], s["species"], s["count"]) for s in species] == [
+        ("SP3", "Bellis perennis", 40),
+        ("SP1", "Pica pica", 15),
+    ]
+
+
 def test_open_index_connection_returns_a_working_connection_locally():
     with patch.dict(os.environ, {}, clear=True):
         con = open_index_connection()
 
     assert con.execute("SELECT 1").fetchone() == (1,)
+
+
+def test_open_index_connection_caps_duckdb_memory_below_the_container_limit():
+    with patch.dict(os.environ, {}, clear=True):
+        con = open_index_connection()
+
+    assert con.execute("SELECT current_setting('memory_limit')").fetchone() == ("1.0 GiB",)
+    assert con.cursor().execute("SELECT current_setting('memory_limit')").fetchone() == ("1.0 GiB",)
 
 
 def test_open_index_connection_configures_gcs_auth_on_cloud_run():
@@ -328,3 +379,95 @@ def test_concurrent_cursors_do_not_corrupt_each_others_results():
 
     assert mismatches == []
 
+
+
+def _unit_vector(*weights: float) -> list[float]:
+    vector = [0.0] * DIM
+    for i, w in enumerate(weights):
+        vector[i] = w
+    norm = sum(v * v for v in vector) ** 0.5
+    return [v / norm for v in vector]
+
+
+def _write_embeddings_fixture(tmp_path, rows: dict[str, list[float]]) -> str:
+    path = str(tmp_path / "embeddings.parquet")
+    con = duckdb.connect()
+    con.execute("CREATE TABLE e (specieskey VARCHAR, embedding FLOAT[])")
+    con.executemany("INSERT INTO e VALUES (?, ?)", list(rows.items()))
+    con.execute(f"COPY e TO '{path}' (FORMAT PARQUET)")
+    return path
+
+
+def test_rank_species_by_similarity_ranks_only_the_candidates_highest_first(tmp_path):
+    embeddings_path = _write_embeddings_fixture(
+        tmp_path,
+        {
+            "SP1": _unit_vector(1.0, 1.0),
+            "SP3": _unit_vector(1.0, 0.1),
+            "ELSEWHERE": _unit_vector(1.0, 0.0),
+        },
+    )
+    candidates = [
+        {"specieskey": "SP1", "species": "Pica pica", "count": 15},
+        {"specieskey": "SP3", "species": "Bellis perennis", "count": 40},
+    ]
+
+    ranked = rank_species_by_similarity(
+        duckdb.connect(), embeddings_path, candidates, _unit_vector(1.0, 0.0), k=5
+    )
+
+    assert [s["species"] for s in ranked] == ["Bellis perennis", "Pica pica"]
+    assert ranked[0]["score"] > ranked[1]["score"]
+    assert ranked[0]["count"] == 40
+
+
+def test_rank_species_by_similarity_returns_at_most_k_and_skips_candidates_without_an_embedding(tmp_path):
+    embeddings_path = _write_embeddings_fixture(
+        tmp_path,
+        {
+            "SP1": _unit_vector(1.0, 1.0),
+            "SP3": _unit_vector(1.0, 0.1),
+            "SP5": _unit_vector(0.0, 1.0),
+        },
+    )
+    candidates = [
+        {"specieskey": key, "species": key, "count": 1}
+        for key in ["SP1", "SP3", "SP5", "NO_WIKIPEDIA_ARTICLE"]
+    ]
+
+    ranked = rank_species_by_similarity(
+        duckdb.connect(), embeddings_path, candidates, _unit_vector(1.0, 0.0), k=2
+    )
+
+    assert [s["specieskey"] for s in ranked] == ["SP3", "SP1"]
+
+
+def test_rank_species_by_similarity_returns_nothing_for_an_area_with_no_species(tmp_path):
+    embeddings_path = _write_embeddings_fixture(tmp_path, {"SP1": _unit_vector(1.0)})
+
+    assert rank_species_by_similarity(
+        duckdb.connect(), embeddings_path, [], _unit_vector(1.0), k=5
+    ) == []
+
+
+def test_warm_index_files_reads_each_file_and_logs_a_checkpoint_per_file(tmp_path, caplog):
+    fact_path, dim_path = _write_fixture_index(tmp_path)
+
+    with caplog.at_level("INFO"):
+        warm_index_files(duckdb.connect(), [fact_path, dim_path])
+
+    warmed = [r.path for r in caplog.records if getattr(r, "checkpoint", None) == "t_warm_index_file"]
+    assert warmed == [fact_path, dim_path]
+
+
+def test_warm_index_files_logs_and_continues_when_a_file_cannot_be_read(tmp_path, caplog):
+    fact_path, _ = _write_fixture_index(tmp_path)
+    missing = str(tmp_path / "missing.parquet")
+
+    with caplog.at_level("INFO"):
+        warm_index_files(duckdb.connect(), [missing, fact_path])
+
+    failures = [r.path for r in caplog.records if r.getMessage() == "index_warm_failed"]
+    warmed = [r.path for r in caplog.records if getattr(r, "checkpoint", None) == "t_warm_index_file"]
+    assert failures == [missing]
+    assert fact_path in warmed
