@@ -8,7 +8,7 @@ Nature Quest is a FastAPI backend + Vite/React frontend that turns a natural-lan
 
 Request path: free text → LLM taxon resolution (OpenRouter, model-agnostic client — currently `openai/gpt-oss-120b:nitro`, generic/unpinned routing, chosen for latency — see `docs/status_docs/REPORT_duckdb_caching_latency_experiment_221026.md`) → per-taxon DuckDB query against a local Parquet index (occurrence counts + common names, pre-aggregated from GBIF's public BigQuery dataset — see ADR-017) → nearest-neighbour route ordering → species enrichment (Wikipedia image/extract only; common name is already joined) → response rendered as map markers (drawn as each species' hotspot-cell footprint, not a precise point — several species can share a cell) plus a results panel. GBIF itself is **not** a live dependency of this path any more — it's a batch data source, not a per-request API call. This sits behind per-IP rate limiting and a daily LLM-call budget guardrail, with structured operational logging and consent-gated PostHog observability (client- and server-side).
 
-The same LLM call also classifies the request's intent (`nature_walk` / `off_topic` / `harmful`); anything but `nature_walk` gets the generic "couldn't match" reply before any species lookup. When the LLM returns no taxon filters for a genuine request (descriptive/thematic queries like "pollinators"), a **semantic fallback** ranks every species recorded in the drawn area by cosine similarity between the embedded query and each species' Wikipedia-extract embedding (read from the bucket), keeps the top 5 if the best match clears a confidence floor, and feeds them into the same route-ordering/enrichment/response path. See ADR-021.
+The same LLM call also classifies the request's intent (`nature_walk` / `off_topic` / `harmful`); anything but `nature_walk` gets the generic "couldn't match" reply before any species lookup. When the LLM returns no taxon filters for a genuine request (descriptive/thematic queries like "pollinators"), a **semantic fallback** ranks every species recorded in the drawn area by cosine similarity between the embedded query and each species' Wikipedia-extract embedding (an in-memory copy loaded at startup, with bucket reads as fallback - ADR-024), keeps the top 5 if the best match clears a confidence floor, and feeds them into the same route-ordering/enrichment/response path. See ADR-021.
 
 Audio narration (spoken per-waypoint field-guide text) is a secondary, optional action available once a walk has resolved: a "Create narrative" control inline in the results panel triggers `POST /api/narrate`, which grounds a short narrative in each species' Wikipedia extract, generates it (Anthropic), synthesizes it to audio (OpenRouter/Kokoro-82M), and returns both in one response. See ADR-014 for the data-flow and response-shape reasoning.
 
@@ -34,9 +34,10 @@ main.py                    create_app(): FastAPI instance, JSON stdout logging c
                              Cloud Run's startup probe (and therefore real traffic) waits for this
                              instead of a user's first request paying it — see
                              docs/status_docs/REPORT_duckdb_caching_latency_experiment_221026.md.
-                             Also loads the query-embedding model and runs a best-effort warm-up
-                             read of the fact/dimension/embeddings files (warm_index_files - logs
-                             and continues on failure, never blocks startup) - see ADR-022
+                             Also loads the query-embedding model, runs a best-effort warm-up
+                             read of the fact/dimension files (warm_index_files - logs and
+                             continues on failure, never blocks startup, ADR-022) and loads the
+                             embeddings into an in-memory table (ensure_embeddings_table, ADR-024)
 routers/health.py          GET /health (also the target of the keep-warm Cloud Scheduler pings)
 routers/query.py           POST /api/query — rate-limited; validate → daily budget → LLM resolve
                              to a list of taxon filters (+ token usage capture) → candidate_cells
@@ -192,10 +193,18 @@ services/
                              Semantic-fallback additions (ADR-021): query_species_in_cells() -
                              same SQL/fields as query_species_for_filter (shared _query_species
                              builder) with no taxon filter; both now return specieskey and group by
-                             it. rank_species_by_similarity() - array_cosine_similarity over
-                             read_parquet(embeddings) restricted to the given candidates (never a
-                             global top-k filtered down), skips candidates with no embedding.
-                             warm_index_files() - best-effort startup warm-up (ADR-022)
+                             it. rank_species_by_similarity() - array_cosine_similarity restricted
+                             to the given candidates (never a global top-k filtered down), skips
+                             candidates with no embedding. It reads the in-memory `embeddings`
+                             table when present, else read_parquet(embeddings) from the bucket.
+                             ensure_embeddings_table() loads that table onto the shared connection
+                             once per process (startup on Cloud Run, first semantic query locally);
+                             best-effort - on failure logs embeddings_load_failed and ranking
+                             stays on bucket reads until the next restart (ADR-024).
+                             warm_index_files() - best-effort startup warm-up (ADR-022).
+                             open_index_connection() caps DuckDB at DUCKDB_MEMORY_LIMIT (1.5GiB,
+                             sized for the ~370MB table plus query working memory, under the 2Gi
+                             container limit) so heavy scans spill or error rather than OOM
   query_embedding.py        embed_query(text) with fastembed/ONNX
                              sentence-transformers/all-MiniLM-L6-v2 (384-dim) - must match the
                              model jobs/wikipedia_embed_extracts.py built the species vectors with
@@ -426,7 +435,8 @@ Browser → Cloud Run (nature-quest-production) → FastAPI (main.py)
                                                     │      species_index.query_species_in_cells →
                                                     │      services/query_embedding.py (in-process) →
                                                     │      rank_species_by_similarity against the
-                                                    │      embeddings parquet on GCS → confidence floor
+                                                    │      in-memory embeddings table (bucket
+                                                    │      fallback, ADR-024) → confidence floor
                                                     │    → services/species_index.py (candidate_cells,
                                                     │      then one DuckDB query per taxon filter against
                                                     │      Parquet on GCS via httpfs — HMAC key from
