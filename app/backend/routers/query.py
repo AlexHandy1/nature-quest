@@ -1,3 +1,4 @@
+import logging
 import os
 from datetime import datetime, timezone
 
@@ -34,6 +35,7 @@ from services.tts import resolve_api_key as resolve_openrouter_api_key
 from services.waypoints import order_waypoints
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 UNRESOLVED_MESSAGE = "Sorry, we couldn't match that to a category we support yet — try something like 'birds' or 'plants'."
 NO_RESULTS_MESSAGE = "We understood your request, but didn't find anything for it here right now."
@@ -100,6 +102,14 @@ def submit_query(request: Request, body: QueryRequest):
 
     try:
         taxon_filters, usage = _resolve_taxon_filters(body.query, body.distinctId, body.consent)
+    except ValueError:
+        # Malformed LLM output (bad intent, unsupported rank, missing fields) -
+        # possibly prompt-induced. Fail closed with the generic reply.
+        logger.warning("llm_output_invalid", extra={"distinct_id": body.distinctId}, exc_info=True)
+        log_query_outcome(
+            body.query, "unresolved", distinct_id=body.distinctId, failed_step="llm_output_invalid"
+        )
+        return {"status": "unresolved", "message": UNRESOLVED_MESSAGE}
     except QueryRefused as refused:
         log_query_outcome(
             body.query,

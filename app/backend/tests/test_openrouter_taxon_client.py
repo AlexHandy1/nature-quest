@@ -167,3 +167,19 @@ def test_query_schema_requires_an_intent_classification():
 
     assert "intent" in schema["required"]
     assert schema["properties"]["intent"]["enum"] == ["nature_walk", "off_topic", "harmful"]
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"intent": "nature_walk"},
+        {"taxonFilters": "Aves", "intent": "nature_walk"},
+        {"taxonFilters": [{"taxonRank": "species", "taxonValue": "Erithacus rubecula"}], "intent": "nature_walk"},
+        {"taxonFilters": [{"taxonRank": "class"}], "intent": "nature_walk"},
+    ],
+)
+def test_resolve_query_raises_when_the_taxon_filters_are_malformed(arguments):
+    client = _mock_client(json.dumps(arguments))
+
+    with pytest.raises(ValueError):
+        resolve_query("robins", client)

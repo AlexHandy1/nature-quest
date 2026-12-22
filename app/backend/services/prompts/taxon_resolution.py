@@ -37,6 +37,7 @@ filters by calling produce_gbif_taxonomy_query.
 """
 
 INTENTS = ["nature_walk", "off_topic", "harmful"]
+TAXON_RANKS = ["kingdom", "phylum", "class", "order", "family", "genus"]
 
 QUERY_SCHEMA_TOOL = {
     "name": "produce_gbif_taxonomy_query",
@@ -60,7 +61,7 @@ QUERY_SCHEMA_TOOL = {
                     "properties": {
                         "taxonRank": {
                             "type": "string",
-                            "enum": ["kingdom", "phylum", "class", "order", "family", "genus"],
+                            "enum": TAXON_RANKS,
                         },
                         "taxonValue": {"type": "string"},
                     },
