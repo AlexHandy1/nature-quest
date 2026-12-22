@@ -16,6 +16,7 @@ def no_real_embedding_model_or_index_reads():
     with (
         patch("main.query_embedding.get_model"),
         patch("main.species_index.warm_index_files"),
+        patch("main.species_index.ensure_embeddings_table"),
     ):
         yield
 
@@ -109,7 +110,7 @@ def test_warm_caches_does_not_load_the_query_embedding_model_locally():
     mock_get_model.assert_not_called()
 
 
-def test_warm_caches_warms_all_three_index_files_on_cloud_run():
+def test_warm_caches_warms_the_fact_and_dimension_files_on_cloud_run():
     with (
         patch.dict("os.environ", {"K_SERVICE": "nature-quest-backend"}),
         patch("main.species_index.get_shared_connection"),
@@ -120,8 +121,17 @@ def test_warm_caches_warms_all_three_index_files_on_cloud_run():
         warm_caches()
 
     mock_warm.assert_called_once()
-    assert mock_warm.call_args.args[1] == [
-        FACT_PARQUET_PATH,
-        DIMENSION_PARQUET_PATH,
-        EMBEDDINGS_PARQUET_PATH,
-    ]
+    assert mock_warm.call_args.args[1] == [FACT_PARQUET_PATH, DIMENSION_PARQUET_PATH]
+
+
+def test_warm_caches_loads_the_embeddings_table_on_cloud_run():
+    with (
+        patch.dict("os.environ", {"K_SERVICE": "nature-quest-backend"}),
+        patch("main.species_index.get_shared_connection"),
+        patch("main.tts.resolve_api_key", return_value="sk-or-test-key"),
+        patch("main.ai_observability.build_openrouter_client"),
+        patch("main.species_index.ensure_embeddings_table") as mock_ensure,
+    ):
+        warm_caches()
+
+    mock_ensure.assert_called_once_with(EMBEDDINGS_PARQUET_PATH)
