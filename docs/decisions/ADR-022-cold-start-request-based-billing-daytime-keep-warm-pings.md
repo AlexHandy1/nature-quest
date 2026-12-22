@@ -113,10 +113,12 @@ with no downtime.
 - Revision `nature-quest-production-00031-4sz` is serving with
   `cpu-throttling: true`, `/health` returns 200, and a manually triggered
   scheduler run succeeded.
-- PostHog check: a consented test query was sent at 11:30:24 UTC with
-  `distinct_id=posthog-cpu-idle-check-221226`. Whether its `$ai_generation`
-  event arrived before the 11:40 ping is **pending maintainer
-  confirmation**; record the result here.
+- PostHog check: a consented test query sent at 11:30:24 UTC
+  (`distinct_id=posthog-cpu-idle-check-221226`) produced its
+  `$ai_generation` event in PostHog. **Confirmed by the maintainer** - no
+  flush change needed.
+- Budget alert created in the Cloud Console as described in Decision 4.
+  **Confirmed by the maintainer.**
 
 ## Alternatives Considered
 
