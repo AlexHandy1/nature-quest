@@ -1,4 +1,15 @@
-export type Outcome = 'resolved' | 'unresolved' | 'no_results' | 'rate_limited' | 'daily_limit_reached'
+export type Outcome =
+  | 'resolved'
+  | 'unresolved'
+  | 'no_results'
+  | 'rate_limited'
+  | 'daily_limit_reached'
+  | 'invalid_request'
+  | 'internal_error'
+  | 'error'
+
+export const GENERIC_ERROR_MESSAGE =
+  "We couldn't reach Nature Quest just now — please check your connection and try again."
 
 export type Result = {
   outcome: Outcome
@@ -11,6 +22,9 @@ const VARIANT_BY_OUTCOME: Record<Outcome, 'success' | 'neutral' | 'error'> = {
   no_results: 'neutral',
   rate_limited: 'error',
   daily_limit_reached: 'error',
+  invalid_request: 'error',
+  internal_error: 'error',
+  error: 'error',
 }
 
 type QueryPanelProps = {
@@ -42,8 +56,10 @@ function QueryPanel({ query, onQueryChange, loading, result, onSubmit }: QueryPa
       </form>
       {loading && <p className="form-message nav-bar__message">Searching for species in your area…</p>}
       {result && !loading && result.outcome !== 'resolved' && (
-        <p className={`form-message nav-bar__message form-message--${VARIANT_BY_OUTCOME[result.outcome]}`}>
-          {result.message}
+        <p
+          className={`form-message nav-bar__message form-message--${VARIANT_BY_OUTCOME[result.outcome] ?? 'error'}`}
+        >
+          {result.message || GENERIC_ERROR_MESSAGE}
         </p>
       )}
     </>
