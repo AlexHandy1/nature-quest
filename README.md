@@ -1,9 +1,9 @@
 # Nature Quest
 
-Nature Quest aims to make it easier and more fun to find interesting nature nearby and get out and experience it, by turning natural-language requests ("Show me some birds and plants!") into guided nature walks grounded in real species observations, for any drawn area in the world. Each walk comes with an AI-generated audio narrative guide, so you can listen to the story of what you're seeing hands-free as you walk the route.
+Nature Quest aims to make it easier and more fun to find interesting nature nearby and get out and experience it, by turning natural-language requests ("Show me some birds and plants!", or descriptive ones like "pollinators" or "creatures that come out at night") into guided nature walks grounded in real species observations, for any drawn area in the world. Each walk comes with an AI-generated audio narrative guide, so you can listen to the story of what you're seeing hands-free as you walk the route.
 
 **Live**: https://nature-quest-production-465dsuxpnq-ew.a.run.app
-(known issue: currently uses Cloud Run with no min instances, so a cold start may take 10-20s to load the app if no existing instance is up; after that, walks should be generated in under a second)
+(Cloud Run scales to zero, so a visit after a quiet spell can wait ~20-30s for a cold start. A keep-warm ping runs every 10 minutes from 06:00 to 23:50 UTC, so cold starts are rare in that window and still likely overnight; see `docs/decisions/ADR-022`. Once warm, walks generate in about a second, slightly longer for descriptive queries.)
 
 ![Nature Quest example walk](docs/images/basic_example_for_readme.png)
 
@@ -12,13 +12,16 @@ Nature Quest aims to make it easier and more fun to find interesting nature near
 **Prerequisites:**
 - Python 3.13
 - Node 22
-- An [Anthropic API key](https://console.anthropic.com/) — required; `POST /api/query` makes a real LLM call
+- An [OpenRouter API key](https://openrouter.ai/) — required; `POST /api/query` makes a real LLM call (and narration's text-to-speech uses it too)
+- An [Anthropic API key](https://console.anthropic.com/) — needed for `POST /api/narrate` (narrative generation)
+- Local copies of the three index files (fact, dimension, Wikipedia embeddings parquet) — `routers/query.py` requires their paths at startup
 - (Optional) a PostHog project token — only needed to test server-side PostHog capture (`consent=True`)
 
 Two servers, in separate terminals:
 
 ```bash
-# backend — POST /api/query needs ANTHROPIC_API_KEY in a repo-root .env (gitignored);
+# backend — needs a repo-root .env (gitignored) with OPENROUTER_API_KEY, ANTHROPIC_API_KEY,
+# and FACT_PARQUET_PATH / DIMENSION_PARQUET_PATH / EMBEDDINGS_PARQUET_PATH pointing at local files;
 # add POSTHOG_PROJECT_TOKEN too if testing server-side PostHog capture (consent=True)
 cd app/backend
 python -m venv venv && source venv/bin/activate   # first time only
