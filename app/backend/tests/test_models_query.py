@@ -48,3 +48,29 @@ def test_polygon_exceeding_the_new_area_cap_raises_validation_error():
 
     with pytest.raises(ValidationError):
         QueryRequest(query="birds", distinctId="anon-1", polygon=oversized_polygon)
+
+
+# Toowoomba (~151.96E) as Leaflet reports it on a repeated world copy: +360
+# and -360 offsets of a real longitude (production log, 7 Nov 2026).
+TOOWOOMBA_PLUS_360 = "POLYGON((511.95 -27.56,511.96 -27.56,511.96 -27.55,511.95 -27.56))"
+TOOWOOMBA_MINUS_360 = "POLYGON((-208.05 -27.56,-208.04 -27.56,-208.04 -27.55,-208.05 -27.56))"
+LATITUDE_91 = "POLYGON((0.0 90.99,0.01 90.99,0.01 91.0,0.0 90.99))"
+
+
+@pytest.mark.parametrize("polygon", [TOOWOOMBA_PLUS_360, TOOWOOMBA_MINUS_360, LATITUDE_91])
+def test_polygon_with_out_of_range_coordinates_raises_validation_error(polygon):
+    with pytest.raises(ValidationError):
+        QueryRequest(query="birds", distinctId="anon-1", polygon=polygon)
+
+
+@pytest.mark.parametrize(
+    "polygon",
+    [
+        "POLYGON((179.99 0.0,180.0 0.0,180.0 0.01,179.99 0.0))",
+        "POLYGON((-180.0 0.0,-179.99 0.0,-179.99 0.01,-180.0 0.0))",
+        "POLYGON((0.0 89.99,0.01 89.99,0.01 90.0,0.0 89.99))",
+        "POLYGON((0.0 -90.0,0.01 -90.0,0.01 -89.99,0.0 -90.0))",
+    ],
+)
+def test_polygon_on_the_exact_coordinate_boundaries_is_accepted(polygon):
+    assert QueryRequest(query="birds", distinctId="anon-1", polygon=polygon).polygon == polygon
