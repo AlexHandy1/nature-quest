@@ -4,7 +4,7 @@ version: 1.0
 date_created: 2026-11-20
 last_updated: 2026-12-22
 tags: [tool]
-status: Design complete, build in progress (updated 2026-12-22 for the semantic search changes)
+status: Built 2026-12-22 (see ADR-023)
 sources:
   - app/frontend/src/components/MapView.tsx (production)
   - app/frontend/src/components/DrawAreaControl.tsx (production)
@@ -177,7 +177,9 @@ The frontend and `models/query.py` are exactly as described. What differs:
 - **REQ-003**: Any area drawn on the map, reached by any combination of drag,
   scroll-zoom, double-click zoom, zoom buttons, keyboard or "Use my
   location", produces WKT with every longitude in [-180, 180].
-- **REQ-004**: `MIN_ZOOM`. [NEEDS INPUT: keep at 2, or raise to 3? At zoom 2
+- **REQ-004**: `MIN_ZOOM`. **Resolved 2026-12-22: stays at 2.** Screenshots
+  at 1280px and 1920px showed plain grey margins, not broken ones. [Original
+  question: keep at 2, or raise to 3? At zoom 2
   the world is 1024px wide, so wider viewports show grey margins beside it.
   Recommendation: decide from an agent-browser screenshot at 1280px and
   1920px during implementation. Raise to 3 only if the margins look broken.
@@ -449,6 +451,21 @@ Options were compared in the 2026-11-19/20 session:
      workaround from 2026-11-20 is no longer needed.
 3. After deploy: confirm the Toowoomba flow on the live app, and check that
    no further `pygeohash` `ValueError` appears in Cloud Run logs.
+
+**Validation record (2026-12-22).**
+- Agent-browser on the Mac, local Vite plus the real backend:
+  - `setView` to longitude 511.96 clamped the centre to 123.8.
+  - Dragging east four times stopped at a visible east edge of exactly 180.
+  - Only one world renders at minimum zoom (`noWrap` confirmed on the live
+    layer).
+- The maintainer verified the Toowoomba draw-and-submit flow by hand, since
+  agent-browser coordinate clicking was unreliable here.
+- Extra regression net beyond this spec:
+  - `tests/test_coordinate_round_trip.py` plus the frontend
+    `polygon.test.ts` round-trip 13 global reference points. A deliberate
+    lat/lon swap fails 6 of them.
+  - `tests/evals/test_coordinate_grounding_eval.py` covers 14 real places,
+    including Fiji and Samoa.
 
 ## 13. Related Specs / Further Reading
 
