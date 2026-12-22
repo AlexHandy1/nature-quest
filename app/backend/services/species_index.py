@@ -14,6 +14,11 @@ CANDIDATE_CELL_STEP_DEG = 0.001
 GCS_HMAC_KEY_ID_SECRET = "gcs-index-data-hmac-key-id"
 GCS_HMAC_SECRET_SECRET = "gcs-index-data-hmac-secret"
 TOP_SPECIES_COUNT = 5
+# Explicit cap well under the 2Gi Cloud Run limit (leaving room for Python,
+# the embedding model and request handling) so heavy concurrent scans spill
+# or error inside DuckDB instead of OOM-killing the container - not left to
+# DuckDB's own detection of the container's memory limit.
+DUCKDB_MEMORY_LIMIT = "1GiB"
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +57,7 @@ def open_index_connection() -> duckdb.DuckDBPyConnection:
     instead."""
     with timed_checkpoint("t_connect"):
         con = duckdb.connect()
+        con.execute(f"SET memory_limit = '{DUCKDB_MEMORY_LIMIT}'")
     if os.environ.get("K_SERVICE"):
         with timed_checkpoint("t_install_load_httpfs"):
             con.execute("INSTALL httpfs")

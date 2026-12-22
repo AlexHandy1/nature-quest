@@ -181,6 +181,14 @@ def test_open_index_connection_returns_a_working_connection_locally():
     assert con.execute("SELECT 1").fetchone() == (1,)
 
 
+def test_open_index_connection_caps_duckdb_memory_below_the_container_limit():
+    with patch.dict(os.environ, {}, clear=True):
+        con = open_index_connection()
+
+    assert con.execute("SELECT current_setting('memory_limit')").fetchone() == ("1.0 GiB",)
+    assert con.cursor().execute("SELECT current_setting('memory_limit')").fetchone() == ("1.0 GiB",)
+
+
 def test_open_index_connection_configures_gcs_auth_on_cloud_run():
     with (
         patch.dict(os.environ, {"K_SERVICE": "nature-quest-backend"}),
